@@ -259,6 +259,23 @@ def load_cpu_lib():
     if _CPU_LIB is None:
         ext = "dylib" if sys.platform == "darwin" else "so"
         lib = ctypes.CDLL(str(NATIVE_DIR / f"librhonet_cpu.{ext}"))
+        try:
+            lib.rhonet_cpu_abi_version.argtypes = []
+            lib.rhonet_cpu_abi_version.restype = ctypes.c_uint32
+            lib.rhonet_cpu_params_size.argtypes = []
+            lib.rhonet_cpu_params_size.restype = ctypes.c_uint32
+        except AttributeError as exc:
+            raise RuntimeError(
+                f"librhonet_cpu.{ext} is outdated (missing ABI version symbols); run `make -C native`"
+            ) from exc
+        abi = lib.rhonet_cpu_abi_version()
+        psz = lib.rhonet_cpu_params_size()
+        expected_psz = ctypes.sizeof(CpuCurveParams)
+        if abi != 2 or psz != expected_psz:
+            raise RuntimeError(
+                f"librhonet_cpu.{ext} ABI mismatch (got abi={abi}, params_size={psz}; "
+                f"expected abi=2, params_size={expected_psz}); run `make -C native`"
+            )
         lib.rhonet_cpu_run_batch.argtypes = [
             ctypes.POINTER(CpuCurveParams),
             ctypes.POINTER(TableEntry),
@@ -517,6 +534,13 @@ class NativeCpuWalker:
             found = list(self._pending_dps)
             self._pending_dps.clear()
             return found
+
+    def drain_pending_dps(self) -> list:
+        """Return and clear any completed DPs buffered before an error (safe even if closed)."""
+        with self._lock:
+            out = list(self._pending_dps)
+            self._pending_dps.clear()
+            return out
 
     def open_segment(self, t: int, segment: int):
         with self._lock:
@@ -808,6 +832,13 @@ class NativeMetalWalker:
             found = list(self._pending_dps)
             self._pending_dps.clear()
             return found
+
+    def drain_pending_dps(self) -> list:
+        """Return and clear any completed DPs buffered before an error (safe even if closed)."""
+        with self._lock:
+            out = list(self._pending_dps)
+            self._pending_dps.clear()
+            return out
 
     def open_segment(self, t: int, segment: int):
         with self._lock:

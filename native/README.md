@@ -11,10 +11,9 @@ Drop-in native accelerators for `rhonet.ec.BatchWalker` implementing the exact
   Builds on macOS (`librhonet_cpu.dylib`) and Linux (`librhonet_cpu.so`).
 - **`rhonet_metal.metal` + `rhonet_metal.m`** — Apple Silicon Metal GPU kernels
   using 32-lane AoSoA limb-tiled unified memory (`MTLResourceStorageModeShared`),
-  low-register unrolled CIOS Montgomery multiplication, 1-byte `branch_j` storage,
-  and uniform-exponent Fermat inversion (`p - 2`) with zero simdgroup divergence:
-  - `rhonet_walk_kernel_4x32`: odd prime `p < 2^127`, `n < 2^128` (4×32-bit CIOS; toy curves, **Exercise 97**, **ECCp-109**)
-  - `rhonet_walk_kernel_5x28`: odd prime `p < 2^136`, `n < 2^136` (5×28-bit deferred-carry branchless Montgomery `R = 2^140` + `mont_sqr28` + constant-time Bernstein-Yang `divsteps28` inversion; **131-bit / ECCp-131**)
+  1-byte `branch_j` storage, and sticky overflow detection:
+  - `rhonet_walk_kernel_4x32`: odd prime `p < 2^127`, `n < 2^128` (4×32-bit CIOS + uniform-exponent Fermat inversion; toy curves, **Exercise 97**, **ECCp-109**)
+  - `rhonet_walk_kernel_5x28`: odd prime `p < 2^136`, `n < 2^136` (5×28-bit deferred-carry branchless Montgomery `R = 2^140` + `mont_sqr28` + fixed-round Bernstein-Yang `divsteps28` inversion; **131-bit / ECCp-131**)
 - **`fast_walker.py`** — Python `ctypes` wrappers (`NativeCpuWalker`, `NativeMetalWalker`)
   with the same checkpoint/opening interface as `rhonet.ec.BatchWalker`.
 

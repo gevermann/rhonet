@@ -189,6 +189,16 @@ static inline u128 mod_inv(u128 a, u128 p) {
     return (u == 1) ? x1 : x2;
 }
 
+#define RHONET_CPU_ABI_VERSION 2u
+
+uint32_t rhonet_cpu_abi_version(void) {
+    return RHONET_CPU_ABI_VERSION;
+}
+
+uint32_t rhonet_cpu_params_size(void) {
+    return (uint32_t)sizeof(CurveParams);
+}
+
 /*
  * Run up to `num_steps` lock-step iterations across `batch` walks.
  * Returns total walk-steps attempted across active walks (matching ec.BatchWalker).

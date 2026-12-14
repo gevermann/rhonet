@@ -5,9 +5,9 @@
  *   1. 32-lane AoSoA limb-tiled memory layout: each 32-lane tile stores limbs
  *      at base + l*32 (base = (idx & ~31)*L + (idx & 31)), giving 100% coalesced
  *      128-byte cache-line loads with all limbs adjacent in the same 4 KB page.
- *   2. Low-register unrolled CIOS Montgomery (4x32-bit) and deferred-carry
- *      branchless Montgomery (5x28-bit, R = 2^140) with uniform-exponent Fermat
- *      inversion (p - 2) for full occupancy and zero simdgroup divergence.
+ *   2. Low-register unrolled 4x32-bit CIOS Montgomery (with uniform-exponent
+ *      Fermat inversion) and 5x28-bit deferred-carry branchless Montgomery
+ *      (R = 2^140, with mont_sqr28 and fixed-round Bernstein-Yang divsteps28).
  *   3. Compact 1-byte branch_j storage (eliminates storing 16-20B x_norm in DRAM).
  *   4. Dual-width specialization:
  *        - rhonet_walk_kernel_4x32: p < 2^127, n < 2^128 (toy, ECCp-97, ECCp-109)
