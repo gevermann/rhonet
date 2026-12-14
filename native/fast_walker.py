@@ -42,6 +42,36 @@ class U128(ctypes.Structure):
         return (int(self.hi) << 64) | int(self.lo)
 
 
+class U192(ctypes.Structure):
+    _fields_ = [("v", ctypes.c_uint32 * 6)]
+
+    @classmethod
+    def from_int(cls, val: int) -> "U192":
+        return cls((
+            val & 0xFFFFFFFF,
+            (val >> 32) & 0xFFFFFFFF,
+            (val >> 64) & 0xFFFFFFFF,
+            (val >> 96) & 0xFFFFFFFF,
+            (val >> 128) & 0xFFFFFFFF,
+            (val >> 160) & 0xFFFFFFFF,
+        ))
+
+    def to_int(self) -> int:
+        out = 0
+        for i in range(5, -1, -1):
+            out = (out << 32) | int(self.v[i])
+        return out
+
+
+class TableEntryWire(ctypes.Structure):
+    _fields_ = [
+        ("rx_m", U192),
+        ("ry_m", U192),
+        ("cj", U192),
+        ("dj", U192),
+    ]
+
+
 class WalkState(ctypes.Structure):
     _fields_ = [
         ("x_m", U128),
@@ -82,10 +112,10 @@ class CpuCurveParams(ctypes.Structure):
 
 class MetalCurveParams(ctypes.Structure):
     _fields_ = [
-        ("p", U128),
-        ("n", U128),
-        ("p_minus_2", U128),
-        ("one_m", U128),
+        ("p", U192),
+        ("n", U192),
+        ("p_minus_2", U192),
+        ("one_m", U192),
         ("n0inv32", ctypes.c_uint32),
         ("p_bits", ctypes.c_uint32),
         ("w", ctypes.c_uint32),
@@ -97,6 +127,21 @@ class MetalCurveParams(ctypes.Structure):
         ("batch_per_thread", ctypes.c_uint32),
         ("num_steps", ctypes.c_uint32),
         ("max_events", ctypes.c_uint32),
+        ("limbs", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
+class MetalWalkEvent(ctypes.Structure):
+    _fields_ = [
+        ("walk_idx", ctypes.c_uint32),
+        ("kind", ctypes.c_uint32),
+        ("t", ctypes.c_uint64),
+        ("steps", ctypes.c_uint64),
+        ("a", U192),
+        ("b", U192),
+        ("x", U192),
+        ("y", U192),
     ]
 
 
@@ -113,22 +158,23 @@ class WalkEvent(ctypes.Structure):
     ]
 
 
-def _validate_spec_and_table(spec: ec.RoundSpec, table):
+def _validate_spec_and_table(spec: ec.RoundSpec, table, *, max_p_bits: int = 127,
+                             max_n_bits: int = 128, max_r: int = 1 << 31):
     # Always validate directly-constructed specs (primality, v <= w, r power of 2, etc.)
     spec.validate(deep=False)
     if spec.negation_map:
         raise ValueError("native kernels only support plain r-adding walks (negation_map=False)")
     p, n = spec.curve.p, spec.curve.n
-    if p >= (1 << 127) or (p & 1) == 0:
-        raise ValueError("2-limb/4-limb Montgomery kernel requires odd prime p < 2^127")
-    if n >= (1 << 128) or n <= 1:
-        raise ValueError("native kernel requires group order 1 < n < 2^128")
+    if p >= (1 << max_p_bits) or (p & 1) == 0:
+        raise ValueError(f"native Montgomery kernel requires odd prime p < 2^{max_p_bits}")
+    if n >= (1 << max_n_bits) or n <= 1:
+        raise ValueError(f"native kernel requires group order 1 < n < 2^{max_n_bits}")
     if not (1 <= spec.w <= 63):
         raise ValueError("native kernel requires 1 <= w <= 63")
     if not (1 <= spec.v <= 63):
         raise ValueError("native kernel requires 1 <= v <= 63")
-    if spec.r > (1 << 31):
-        raise ValueError("native kernel requires r <= 2^31")
+    if spec.r > max_r:
+        raise ValueError(f"native kernel requires r <= {max_r}")
     if ec.MAX_REPLAY_STEPS(spec) >= (1 << 64):
         raise ValueError("native kernel requires MAX_REPLAY_STEPS(spec) < 2^64")
     if len(table) != spec.r:
@@ -143,8 +189,8 @@ def _validate_t(t, checkpoints: dict) -> int:
     return t
 
 
-def _mont_constants(p: int):
-    R = 1 << 128
+def _mont_constants(p: int, r_bits: int = 128):
+    R = 1 << r_bits
     one_m = R % p
     r2 = (R * R) % p
     n0inv64 = (-pow(p & 0xFFFFFFFFFFFFFFFF, -1, 1 << 64)) & 0xFFFFFFFFFFFFFFFF
@@ -152,18 +198,29 @@ def _mont_constants(p: int):
     return one_m, r2, n0inv64, n0inv32
 
 
-def _to_mont(x: int, p: int) -> int:
-    return (x << 128) % p
+def _to_mont(x: int, p: int, r_bits: int = 128) -> int:
+    return (x << r_bits) % p
 
 
 def _build_table(spec: ec.RoundSpec, table):
     p = spec.curve.p
     arr = (TableEntry * len(table))()
     for i, (rx, ry, cj, dj) in enumerate(table):
-        arr[i].rx_m = U128.from_int(_to_mont(rx, p))
-        arr[i].ry_m = U128.from_int(_to_mont(ry, p))
+        arr[i].rx_m = U128.from_int(_to_mont(rx, p, 128))
+        arr[i].ry_m = U128.from_int(_to_mont(ry, p, 128))
         arr[i].cj = U128.from_int(cj)
         arr[i].dj = U128.from_int(dj)
+    return arr
+
+
+def _build_metal_table(spec: ec.RoundSpec, table, r_bits: int):
+    p = spec.curve.p
+    arr = (TableEntryWire * len(table))()
+    for i, (rx, ry, cj, dj) in enumerate(table):
+        arr[i].rx_m = U192.from_int(_to_mont(rx, p, r_bits))
+        arr[i].ry_m = U192.from_int(_to_mont(ry, p, r_bits))
+        arr[i].cj = U192.from_int(cj)
+        arr[i].dj = U192.from_int(dj)
     return arr
 
 
@@ -216,12 +273,36 @@ def load_metal_lib():
         lib.rhonet_metal_create.argtypes = [
             ctypes.c_char_p,
             ctypes.POINTER(MetalCurveParams),
-            ctypes.POINTER(TableEntry),
+            ctypes.POINTER(TableEntryWire),
             ctypes.c_uint32,
         ]
         lib.rhonet_metal_create.restype = ctypes.c_void_p
-        lib.rhonet_metal_walks_ptr.argtypes = [ctypes.c_void_p]
-        lib.rhonet_metal_walks_ptr.restype = ctypes.c_void_p
+        lib.rhonet_metal_set_slot.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+        ]
+        lib.rhonet_metal_set_slot.restype = ctypes.c_int
+        lib.rhonet_metal_get_slot.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.rhonet_metal_get_slot.restype = ctypes.c_int
         lib.rhonet_metal_events_ptr.argtypes = [ctypes.c_void_p]
         lib.rhonet_metal_events_ptr.restype = ctypes.c_void_p
         lib.rhonet_metal_device_name.argtypes = [ctypes.c_void_p]
@@ -391,12 +472,20 @@ class NativeCpuWalker:
 
 
 class NativeMetalWalker:
-    """Apple Silicon Metal GPU walker backed by 4-limb Montgomery MSL kernel."""
+    """Apple Silicon Metal GPU walker backed by optimized SoA 4-limb (<=127-bit)
+    and 5-limb (<=159-bit, ECCp-131) Montgomery MSL kernels."""
 
     def __init__(self, spec: ec.RoundSpec, table, pubkey_hex: str,
                  num_threads: int = 2048, batch_per_thread: int = 32,
                  rng_t=None, max_events: int = 262144, init_walks: bool = True):
-        _validate_spec_and_table(spec, table)
+        # Auto-select 4-limb (<=127-bit) or 5-limb (<=159-bit, ECCp-131) kernel.
+        if spec.curve.p < (1 << 127) and spec.curve.n < (1 << 128):
+            limbs = 4
+            _validate_spec_and_table(spec, table, max_p_bits=127, max_n_bits=128, max_r=256)
+        else:
+            limbs = 5
+            _validate_spec_and_table(spec, table, max_p_bits=159, max_n_bits=160, max_r=256)
+
         if type(num_threads) is not int or not (1 <= num_threads <= UINT32_MAX):
             raise ValueError(f"num_threads must be an int in [1, {UINT32_MAX}]")
         if type(batch_per_thread) is not int or not (1 <= batch_per_thread <= INT32_MAX):
@@ -412,6 +501,9 @@ class NativeMetalWalker:
         self._lock = threading.Lock()
         self.spec = spec
         self.p = spec.curve.p
+        self.limbs = limbs
+        self.r_bits = 32 * limbs
+        self.r_inv = pow(1 << self.r_bits, -1, self.p)
         self.pubkey = pubkey_hex
         self.num_threads = num_threads
         self.batch_per_thread = batch_per_thread
@@ -420,13 +512,13 @@ class NativeMetalWalker:
         self.rng_t = rng_t
         self.lib = load_metal_lib()
 
-        one_m, _, _, n0inv32 = _mont_constants(self.p)
+        one_m, _, _, n0inv32 = _mont_constants(self.p, self.r_bits)
         pm2 = self.p - 2
         self.params = MetalCurveParams(
-            p=U128.from_int(self.p),
-            n=U128.from_int(spec.curve.n),
-            p_minus_2=U128.from_int(pm2),
-            one_m=U128.from_int(one_m),
+            p=U192.from_int(self.p),
+            n=U192.from_int(spec.curve.n),
+            p_minus_2=U192.from_int(pm2),
+            one_m=U192.from_int(one_m),
             n0inv32=n0inv32,
             p_bits=pm2.bit_length(),
             w=spec.w,
@@ -438,8 +530,10 @@ class NativeMetalWalker:
             batch_per_thread=batch_per_thread,
             num_steps=1,
             max_events=max_events,
+            limbs=limbs,
+            _pad=0,
         )
-        self.table_arr = _build_table(spec, table)
+        self.table_arr = _build_metal_table(spec, table, self.r_bits)
         shader_path = str(NATIVE_DIR / "rhonet_metal.metal").encode("utf-8")
         self.ctx = self.lib.rhonet_metal_create(
             shader_path, ctypes.byref(self.params), self.table_arr, len(table)
@@ -447,10 +541,8 @@ class NativeMetalWalker:
         if not self.ctx:
             raise RuntimeError("Failed to initialize Metal walker context")
 
-        walks_addr = self.lib.rhonet_metal_walks_ptr(self.ctx)
         events_addr = self.lib.rhonet_metal_events_ptr(self.ctx)
-        self._walks = (WalkState * self.total_walks).from_address(walks_addr)
-        self._events = (WalkEvent * self.max_events).from_address(events_addr)
+        self._events = (MetalWalkEvent * self.max_events).from_address(events_addr)
         self.device_name = self.lib.rhonet_metal_device_name(self.ctx).decode("utf-8")
         self.checkpoints = {}
         self.steps_done = 0
@@ -475,6 +567,20 @@ class NativeMetalWalker:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
+    def _write_slot_unlocked(self, idx: int, a: int, b: int, x: int, y: int, t: int,
+                             steps: int = 0, active: int = 1):
+        x_m = U192.from_int(_to_mont(x, self.p, self.r_bits))
+        y_m = U192.from_int(_to_mont(y, self.p, self.r_bits))
+        ua = U192.from_int(a)
+        ub = U192.from_int(b)
+        branch_j = ec.branch_index(x, self.spec.r, self.spec.w)
+        rc = self.lib.rhonet_metal_set_slot(
+            self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
+            ctypes.byref(ua), ctypes.byref(ub), t, steps, active, branch_j
+        )
+        if rc != 0:
+            raise RuntimeError(f"rhonet_metal_set_slot failed for idx={idx}")
+
     def _set_slot_raw(self, idx: int, a: int, b: int, x: int, y: int, t: int,
                       track_checkpoint: bool = False):
         """Internal raw slot setter for benchmarks/tests (bypasses PRF derivation)."""
@@ -486,15 +592,27 @@ class NativeMetalWalker:
             if track_checkpoint:
                 _validate_t(t, self.checkpoints)
                 self.checkpoints[t] = [[a, b, x, y]]
-            w = self._walks[idx]
-            w.x_m = U128.from_int(_to_mont(x, self.p))
-            w.y_m = U128.from_int(_to_mont(y, self.p))
-            w.x_norm = U128.from_int(x)
-            w.a = U128.from_int(a)
-            w.b = U128.from_int(b)
-            w.t = t
-            w.steps = 0
-            w.active = 1
+            self._write_slot_unlocked(idx, a, b, x, y, t, steps=0, active=1)
+
+    def _set_active_raw(self, idx: int, active: int):
+        """Internal helper for trace-continuation tests."""
+        with self._lock:
+            if not self.ctx:
+                raise RuntimeError("NativeMetalWalker is closed")
+            x_m, y_m, ua, ub = U192(), U192(), U192(), U192()
+            t, steps = ctypes.c_uint64(0), ctypes.c_uint64(0)
+            act, bj = ctypes.c_uint8(0), ctypes.c_uint8(0)
+            if self.lib.rhonet_metal_get_slot(
+                self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
+                ctypes.byref(ua), ctypes.byref(ub),
+                ctypes.byref(t), ctypes.byref(steps), ctypes.byref(act), ctypes.byref(bj)
+            ) != 0:
+                raise RuntimeError(f"rhonet_metal_get_slot failed for idx={idx}")
+            self.lib.rhonet_metal_set_slot(
+                self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
+                ctypes.byref(ua), ctypes.byref(ub),
+                t.value, steps.value, active, bj.value
+            )
 
     def _init_slot_unlocked(self, idx: int):
         while True:
@@ -502,15 +620,7 @@ class NativeMetalWalker:
             a, b, P = ec.derive_start(self.spec, self.pubkey, t)
             if P is not ec.INF:
                 self.checkpoints[t] = [[a, b, P[0], P[1]]]
-                w = self._walks[idx]
-                w.x_m = U128.from_int(_to_mont(P[0], self.p))
-                w.y_m = U128.from_int(_to_mont(P[1], self.p))
-                w.x_norm = U128.from_int(P[0])
-                w.a = U128.from_int(a)
-                w.b = U128.from_int(b)
-                w.t = t
-                w.steps = 0
-                w.active = 1
+                self._write_slot_unlocked(idx, a, b, P[0], P[1], t, steps=0, active=1)
                 return
 
     def get_walk_state(self, idx: int) -> dict:
@@ -519,15 +629,27 @@ class NativeMetalWalker:
                 raise RuntimeError("NativeMetalWalker is closed")
             if not (0 <= idx < self.total_walks):
                 raise IndexError(idx)
-            st = self._walks[idx]
+            x_m, y_m, ua, ub = U192(), U192(), U192(), U192()
+            t, steps = ctypes.c_uint64(0), ctypes.c_uint64(0)
+            act, bj = ctypes.c_uint8(0), ctypes.c_uint8(0)
+            rc = self.lib.rhonet_metal_get_slot(
+                self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
+                ctypes.byref(ua), ctypes.byref(ub),
+                ctypes.byref(t), ctypes.byref(steps), ctypes.byref(act), ctypes.byref(bj)
+            )
+            if rc != 0:
+                raise RuntimeError(f"rhonet_metal_get_slot failed for idx={idx}")
+            x_norm = (x_m.to_int() * self.r_inv) % self.p
+            y_norm = (y_m.to_int() * self.r_inv) % self.p
             return {
-                "x_norm": st.x_norm.to_int(),
-                "y_m": st.y_m.to_int(),
-                "a": st.a.to_int(),
-                "b": st.b.to_int(),
-                "t": int(st.t),
-                "steps": int(st.steps),
-                "active": int(st.active),
+                "x_norm": x_norm,
+                "y_norm": y_norm,
+                "y_m": y_m.to_int(),
+                "a": ua.to_int(),
+                "b": ub.to_int(),
+                "t": int(t.value),
+                "steps": int(steps.value),
+                "active": int(act.value),
             }
 
     def _run_once_unlocked(self, num_steps: int, auto_replace: bool):
@@ -611,7 +733,6 @@ class NativeMetalWalker:
 
     def _close_unlocked(self):
         if getattr(self, "ctx", None):
-            self._walks = None
             self._events = None
             self.lib.rhonet_metal_destroy(self.ctx)
             self.ctx = None

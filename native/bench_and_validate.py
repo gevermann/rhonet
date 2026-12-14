@@ -47,10 +47,13 @@ def validate_vectors(backends):
                                      rng_t=iter([t_trace]).__next__)
         try:
             for step_idx in range(trace["steps"]):
-                w._walks[0].active = 1
+                if backend == "c":
+                    w._walks[0].active = 1
+                else:
+                    w._set_active_raw(0, 1)
                 w.step(1, auto_replace=False)
                 st = w.get_walk_state(0)
-                got_y = (st["y_m"] * R_inv) % spec.curve.p
+                got_y = st["y_norm"] if backend == "metal" else (st["y_m"] * R_inv) % spec.curve.p
                 exp = trace["states"][step_idx + 1]
                 _check(
                     [st["a"], st["b"], st["x_norm"], got_y] == exp,
@@ -115,7 +118,7 @@ def validate_eccp97(backends):
             for i in range(B):
                 px, py, pa, pb, pt, psteps = py_w.walks[i]
                 st = w.get_walk_state(i)
-                gy = (st["y_m"] * R_inv) % spec.curve.p
+                gy = st["y_norm"] if backend == "metal" else (st["y_m"] * R_inv) % spec.curve.p
                 _check(
                     (st["x_norm"], gy, st["a"], st["b"], st["t"], st["steps"]) == (px, py, pa, pb, pt, psteps),
                     f"{label} mismatch on Exercise 97 walk {i}",
@@ -209,7 +212,7 @@ def benchmark_eccp97(backends):
         b = (b + dj) % n
 
     lib_metal = fw.load_metal_lib()
-    for (n_thr, b_thr, k_steps) in [(2048, 32, 256), (4096, 32, 256), (4096, 64, 256), (8192, 32, 256)]:
+    for (n_thr, b_thr, k_steps) in [(4096, 32, 256), (4096, 64, 256), (8192, 32, 256), (8192, 64, 256)]:
         with fw.NativeMetalWalker(spec, table, pk, num_threads=n_thr, batch_per_thread=b_thr,
                                   init_walks=False) as m_w:
             for idx in range(m_w.total_walks):
@@ -230,6 +233,52 @@ def benchmark_eccp97(backends):
             dt = time.perf_counter() - t0
             m_rate = m_steps / dt
             print(f"  Metal GPU raw ({m_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s  ({m_rate / py_rate:6.1f}x raw vs 1c Py)")
+
+    # 5. ECCp-131 (5-limb Metal) benchmark
+    print("\n=== 4. Benchmarking on ECCp-131 (131-bit prime, 5-limb Metal) ===")
+    c131 = ec.Curve(
+        p=1775747355316798319037564644570581702369, a=0, b=22,
+        n=1775747355316798319049390984854222591521,
+        gx=1394758766049773161656590864642363472636,
+        gy=791016259533951101858150920176513332456,
+    )
+    spec131 = ec.RoundSpec(
+        round_id="eccp131-bench", curve=c131,
+        qx=557043987402953225629657222152526351658,
+        qy=1724629916988297244115143559701219897914,
+        bits=131, w=32, r=32, ticket_d=33, credit_unit_log2=32,
+        spot_check_rate=32, epoch_seconds=3600, quota_dps_per_epoch_base=2048,
+        prize_pool_usdc=20000.0, max_walk_len_log2=35, v=20,
+    )
+    tbl131 = ec.walk_table(spec131)
+    a0, b0, P0 = ec.derive_start(spec131, pk, 0)
+    pts131, P, a, b = [], P0, a0, b0
+    for i in range(1024):
+        pts131.append((P[0], P[1], a, b))
+        rx, ry, cj, dj = tbl131[i % len(tbl131)]
+        P = spec131.curve.add(P, (rx, ry))
+        a = (a + cj) % spec131.curve.n
+        b = (b + dj) % spec131.curve.n
+    for (n_thr, b_thr, k_steps) in [(4096, 64, 256), (8192, 32, 256), (8192, 64, 256)]:
+        with fw.NativeMetalWalker(spec131, tbl131, pk, num_threads=n_thr, batch_per_thread=b_thr,
+                                  init_walks=False) as m_w:
+            for idx in range(m_w.total_walks):
+                px, py, pa, pb = pts131[idx & 1023]
+                m_w._set_slot_raw(idx, pa, pb, px, py, idx, track_checkpoint=False)
+            out_ev = ctypes.c_uint32(0)
+            out_err = ctypes.c_int(0)
+            lib_metal.rhonet_metal_run(m_w.ctx, 16, ctypes.byref(out_ev), ctypes.byref(out_err))
+            _check(out_err.value == 0, f"Metal 131 warmup error: {out_err.value}")
+            m_steps = 0
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < 2.0:
+                m_steps += int(lib_metal.rhonet_metal_run(
+                    m_w.ctx, k_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
+                ))
+                _check(out_err.value == 0, f"Metal 131 run error: {out_err.value}")
+            dt = time.perf_counter() - t0
+            m_rate = m_steps / dt
+            print(f"  Metal GPU 5-limb raw ({m_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s")
 
 
 if __name__ == "__main__":

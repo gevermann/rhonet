@@ -50,10 +50,13 @@ class NativeWalkerTests(unittest.TestCase):
             w = self._make_walker(backend, spec, table, pk, 1, iter([trace["t"]]).__next__)
             try:
                 for step_idx in range(trace["steps"]):
-                    w._walks[0].active = 1
+                    if backend == "c":
+                        w._walks[0].active = 1
+                    else:
+                        w._set_active_raw(0, 1)
                     w.step(1, auto_replace=False)
                     st = w.get_walk_state(0)
-                    got_y = (st["y_m"] * R_inv) % spec.curve.p
+                    got_y = st["y_norm"] if backend == "metal" else (st["y_m"] * R_inv) % spec.curve.p
                     self.assertEqual(
                         [st["a"], st["b"], st["x_norm"], got_y],
                         trace["states"][step_idx + 1],
@@ -120,7 +123,7 @@ class NativeWalkerTests(unittest.TestCase):
                 for i in range(B):
                     px, py, pa, pb, pt, psteps = py_w.walks[i]
                     st = w.get_walk_state(i)
-                    gy = (st["y_m"] * R_inv) % spec.curve.p
+                    gy = st["y_norm"] if backend == "metal" else (st["y_m"] * R_inv) % spec.curve.p
                     self.assertEqual(
                         (st["x_norm"], gy, st["a"], st["b"], st["t"], st["steps"]),
                         (px, py, pa, pb, pt, psteps),
@@ -128,6 +131,42 @@ class NativeWalkerTests(unittest.TestCase):
             finally:
                 if backend == "metal":
                     w.close()
+
+    def test_eccp131_metal_bit_exact(self):
+        if not self.has_metal:
+            self.skipTest("Metal device not available")
+        c131 = ec.Curve(
+            p=1775747355316798319037564644570581702369,
+            a=0, b=22,
+            n=1775747355316798319049390984854222591521,
+            gx=1394758766049773161656590864642363472636,
+            gy=791016259533951101858150920176513332456,
+        )
+        spec131 = ec.RoundSpec(
+            round_id="eccp131-test", curve=c131,
+            qx=557043987402953225629657222152526351658,
+            qy=1724629916988297244115143559701219897914,
+            bits=131, w=32, r=32, ticket_d=33, credit_unit_log2=32,
+            spot_check_rate=32, epoch_seconds=3600, quota_dps_per_epoch_base=2048,
+            prize_pool_usdc=20000.0, max_walk_len_log2=35, v=20,
+        )
+        table = ec.walk_table(spec131)
+        pk = "22" * 32
+        B, STEPS = 32, 300
+        py_w = ec.BatchWalker(spec131, table, pk, batch=B, rng_t=itertools.count(0).__next__)
+        for _ in range(STEPS):
+            py_w.step()
+        with fw.NativeMetalWalker(spec131, table, pk, num_threads=4, batch_per_thread=8,
+                                  rng_t=itertools.count(0).__next__) as w:
+            self.assertEqual(w.limbs, 5)
+            w.step(STEPS)
+            for i in range(B):
+                px, py, pa, pb, pt, psteps = py_w.walks[i]
+                st = w.get_walk_state(i)
+                self.assertEqual(
+                    (st["x_norm"], st["y_norm"], st["a"], st["b"], st["t"], st["steps"]),
+                    (px, py, pa, pb, pt, psteps),
+                )
 
     def test_auto_replace_and_all_segments_verify(self):
         spec = ec.RoundSpec.load(str(ROOT / "rounds/r32.json"))
@@ -164,9 +203,13 @@ class NativeWalkerTests(unittest.TestCase):
         for backend in self._backends():
             w = self._make_walker(backend, spec, const_table, pk, 2, itertools.count(0).__next__)
             try:
-                w._walks[0].x_m = fw.U128.from_int(fw._to_mont(rx, spec.curve.p))
-                w._walks[0].y_m = fw.U128.from_int(fw._to_mont(ry, spec.curve.p))
-                w._walks[0].x_norm = fw.U128.from_int(rx)
+                if backend == "c":
+                    w._walks[0].x_m = fw.U128.from_int(fw._to_mont(rx, spec.curve.p))
+                    w._walks[0].y_m = fw.U128.from_int(fw._to_mont(ry, spec.curve.p))
+                    w._walks[0].x_norm = fw.U128.from_int(rx)
+                else:
+                    st0 = w.get_walk_state(0)
+                    w._set_slot_raw(0, st0["a"], st0["b"], rx, ry, st0["t"], track_checkpoint=False)
                 w.step(1, auto_replace=False)
                 self.assertEqual(w.abandoned, 1)
                 self.assertEqual(w.get_walk_state(0)["active"], 0)
@@ -231,7 +274,6 @@ class NativeWalkerTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 copy.copy(w)
             w.close()
-            self.assertIsNone(w._walks)
             self.assertIsNone(w._events)
             with self.assertRaises(RuntimeError):
                 w.step(1)

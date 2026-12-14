@@ -1,8 +1,9 @@
 /*
- * Objective-C Metal host wrapper for RhoNet Apple Silicon GPU walker.
+ * Objective-C Metal host wrapper for RhoNet optimized Apple Silicon GPU walkers.
  *
- * Uses MTLResourceStorageModeShared (zero-copy unified memory) so the host
- * can read/write WalkState and WalkEvent buffers directly without copies.
+ * Uses Structure-of-Arrays (SoA) unified-memory buffers (MTLResourceStorageModeShared)
+ * and dispatches either rhonet_walk_kernel_4limb (p < 2^127) or
+ * rhonet_walk_kernel_5limb (p < 2^159, including ECCp-131).
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -13,33 +14,43 @@
 #include <limits.h>
 
 typedef struct {
+    uint32_t v[6];
+} u192m;
+
+typedef struct {
     uint32_t v[4];
 } u128m;
 
 typedef struct {
-    u128m x_m;
-    u128m y_m;
-    u128m x_norm;
-    u128m a;
-    u128m b;
-    uint64_t t;
-    uint64_t steps;
-    uint32_t active;
-    uint32_t _pad;
-} WalkState;
+    uint32_t v[5];
+} u160m;
 
 typedef struct {
     u128m rx_m;
     u128m ry_m;
     u128m cj;
     u128m dj;
-} TableEntry;
+} TableEntry4;
 
 typedef struct {
-    u128m p;
-    u128m n;
-    u128m p_minus_2;
-    u128m one_m;
+    u160m rx_m;
+    u160m ry_m;
+    u160m cj;
+    u160m dj;
+} TableEntry5;
+
+typedef struct {
+    u192m rx_m;
+    u192m ry_m;
+    u192m cj;
+    u192m dj;
+} TableEntryWire;
+
+typedef struct {
+    u192m p;
+    u192m n;
+    u192m p_minus_2;
+    u192m one_m;
     uint32_t n0inv32;
     uint32_t p_bits;
     uint32_t w;
@@ -51,6 +62,8 @@ typedef struct {
     uint32_t batch_per_thread;
     uint32_t num_steps;
     uint32_t max_events;
+    uint32_t limbs;
+    uint32_t _pad;
 } MetalCurveParams;
 
 typedef struct {
@@ -58,10 +71,10 @@ typedef struct {
     uint32_t kind;
     uint64_t t;
     uint64_t steps;
-    u128m a;
-    u128m b;
-    u128m x;
-    u128m y;
+    u192m a;
+    u192m b;
+    u192m x;
+    u192m y;
 } WalkEvent;
 
 typedef struct {
@@ -70,13 +83,21 @@ typedef struct {
     id<MTLComputePipelineState> pipeline;
     id<MTLBuffer> params_buf;
     id<MTLBuffer> table_buf;
-    id<MTLBuffer> walks_buf;
+    id<MTLBuffer> x_m_buf;
+    id<MTLBuffer> y_m_buf;
+    id<MTLBuffer> a_buf;
+    id<MTLBuffer> b_buf;
+    id<MTLBuffer> t_buf;
+    id<MTLBuffer> steps_buf;
+    id<MTLBuffer> active_buf;
+    id<MTLBuffer> branch_buf;
     id<MTLBuffer> pref_buf;
     id<MTLBuffer> events_buf;
     id<MTLBuffer> ev_count_buf;
     id<MTLBuffer> steps_lo_buf;
     id<MTLBuffer> steps_hi_buf;
     MetalCurveParams params;
+    size_t total_walks;
     char device_name[128];
 } MetalContext;
 
@@ -92,10 +113,11 @@ int rhonet_metal_has_device(void) {
 void *rhonet_metal_create(
     const char *shader_path,
     const MetalCurveParams *params,
-    const TableEntry *table,
+    const TableEntryWire *table,
     uint32_t table_len
 ) {
     if (!shader_path || !params || !table || table_len == 0 ||
+        (params->limbs != 4 && params->limbs != 5) ||
         params->num_threads == 0 || params->batch_per_thread == 0 ||
         params->batch_per_thread > (uint32_t)INT32_MAX ||
         params->max_events == 0) {
@@ -103,13 +125,18 @@ void *rhonet_metal_create(
         return NULL;
     }
     uint64_t total_walks_u64 = (uint64_t)params->num_threads * (uint64_t)params->batch_per_thread;
-    if (total_walks_u64 == 0 || total_walks_u64 > (uint64_t)UINT32_MAX ||
-        total_walks_u64 > SIZE_MAX / sizeof(WalkState) ||
-        (uint64_t)table_len > SIZE_MAX / sizeof(TableEntry) ||
+    uint64_t padded_walks_u64 = (total_walks_u64 + 31ULL) & ~31ULL;
+    size_t elem_size = params->limbs == 4 ? sizeof(u128m) : sizeof(u160m);
+    size_t table_entry_size = params->limbs == 4 ? sizeof(TableEntry4) : sizeof(TableEntry5);
+    if (total_walks_u64 == 0 || padded_walks_u64 > (uint64_t)UINT32_MAX ||
+        padded_walks_u64 > SIZE_MAX / elem_size ||
+        total_walks_u64 > SIZE_MAX / sizeof(uint64_t) ||
+        (uint64_t)table_len > SIZE_MAX / table_entry_size ||
         (uint64_t)params->max_events > SIZE_MAX / sizeof(WalkEvent)) {
         fprintf(stderr, "[rhonet_metal] allocation size overflow\n");
         return NULL;
     }
+
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
@@ -136,7 +163,9 @@ void *rhonet_metal_create(
             return NULL;
         }
 
-        id<MTLFunction> fn = [lib newFunctionWithName:@"rhonet_walk_kernel"];
+        NSString *fn_name = params->limbs == 4 ? @"rhonet_walk_kernel_4limb"
+                                               : @"rhonet_walk_kernel_5limb";
+        id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
         if (!fn) {
             fprintf(stderr, "[rhonet_metal] kernel function not found\n");
             return NULL;
@@ -155,7 +184,9 @@ void *rhonet_metal_create(
             return NULL;
         }
 
-        size_t total_walks = (size_t)params->num_threads * (size_t)params->batch_per_thread;
+        size_t total_walks = (size_t)total_walks_u64;
+        /* Pad AoSoA limb buffers to a multiple of 32 lanes */
+        size_t padded_walks = (total_walks + 31u) & ~(size_t)31u;
         MTLResourceOptions shared = MTLResourceStorageModeShared;
 
         MetalContext *ctx = (MetalContext *)calloc(1, sizeof(MetalContext));
@@ -167,17 +198,23 @@ void *rhonet_metal_create(
         ctx->queue = queue;
         ctx->pipeline = pipeline;
         ctx->params = *params;
+        ctx->total_walks = total_walks;
         strncpy(ctx->device_name, [[device name] UTF8String], sizeof(ctx->device_name) - 1);
 
         ctx->params_buf = [device newBufferWithBytes:params
                                               length:sizeof(MetalCurveParams)
                                              options:shared];
-        ctx->table_buf = [device newBufferWithBytes:table
-                                             length:(size_t)table_len * sizeof(TableEntry)
-                                            options:shared];
-        ctx->walks_buf = [device newBufferWithLength:total_walks * sizeof(WalkState)
+        ctx->table_buf = [device newBufferWithLength:(size_t)table_len * table_entry_size
                                              options:shared];
-        ctx->pref_buf = [device newBufferWithLength:total_walks * sizeof(u128m)
+        ctx->x_m_buf = [device newBufferWithLength:padded_walks * elem_size options:shared];
+        ctx->y_m_buf = [device newBufferWithLength:padded_walks * elem_size options:shared];
+        ctx->a_buf = [device newBufferWithLength:padded_walks * elem_size options:shared];
+        ctx->b_buf = [device newBufferWithLength:padded_walks * elem_size options:shared];
+        ctx->t_buf = [device newBufferWithLength:total_walks * sizeof(uint64_t) options:shared];
+        ctx->steps_buf = [device newBufferWithLength:total_walks * sizeof(uint64_t) options:shared];
+        ctx->active_buf = [device newBufferWithLength:total_walks * sizeof(uint8_t) options:shared];
+        ctx->branch_buf = [device newBufferWithLength:total_walks * sizeof(uint8_t) options:shared];
+        ctx->pref_buf = [device newBufferWithLength:padded_walks * elem_size
                                             options:MTLResourceStorageModePrivate];
         ctx->events_buf = [device newBufferWithLength:(size_t)params->max_events * sizeof(WalkEvent)
                                               options:shared];
@@ -185,22 +222,118 @@ void *rhonet_metal_create(
         ctx->steps_lo_buf = [device newBufferWithLength:sizeof(uint32_t) options:shared];
         ctx->steps_hi_buf = [device newBufferWithLength:sizeof(uint32_t) options:shared];
 
-        if (!ctx->params_buf || !ctx->table_buf || !ctx->walks_buf || !ctx->pref_buf ||
+        if (!ctx->params_buf || !ctx->table_buf || !ctx->x_m_buf || !ctx->y_m_buf ||
+            !ctx->a_buf || !ctx->b_buf || !ctx->t_buf || !ctx->steps_buf ||
+            !ctx->active_buf || !ctx->branch_buf || !ctx->pref_buf ||
             !ctx->events_buf || !ctx->ev_count_buf || !ctx->steps_lo_buf || !ctx->steps_hi_buf) {
             fprintf(stderr, "[rhonet_metal] Metal buffer allocation failed\n");
             rhonet_metal_destroy(ctx);
             return NULL;
         }
 
-        memset([ctx->walks_buf contents], 0, total_walks * sizeof(WalkState));
+        /* Pack walk table into native 4-limb or 5-limb layout */
+        if (params->limbs == 4) {
+            TableEntry4 *dst = (TableEntry4 *)[ctx->table_buf contents];
+            for (uint32_t i = 0; i < table_len; i++) {
+                memcpy(dst[i].rx_m.v, table[i].rx_m.v, 16);
+                memcpy(dst[i].ry_m.v, table[i].ry_m.v, 16);
+                memcpy(dst[i].cj.v, table[i].cj.v, 16);
+                memcpy(dst[i].dj.v, table[i].dj.v, 16);
+            }
+        } else {
+            TableEntry5 *dst = (TableEntry5 *)[ctx->table_buf contents];
+            for (uint32_t i = 0; i < table_len; i++) {
+                memcpy(dst[i].rx_m.v, table[i].rx_m.v, 20);
+                memcpy(dst[i].ry_m.v, table[i].ry_m.v, 20);
+                memcpy(dst[i].cj.v, table[i].cj.v, 20);
+                memcpy(dst[i].dj.v, table[i].dj.v, 20);
+            }
+        }
+
+        memset([ctx->active_buf contents], 0, total_walks);
+        memset([ctx->branch_buf contents], 0, total_walks);
         return (void *)ctx;
     }
 }
 
-void *rhonet_metal_walks_ptr(void *vctx) {
-    if (!vctx) return NULL;
+int rhonet_metal_set_slot(
+    void *vctx,
+    uint32_t idx,
+    const u192m *x_m,
+    const u192m *y_m,
+    const u192m *a,
+    const u192m *b,
+    uint64_t t,
+    uint64_t steps,
+    uint8_t active,
+    uint8_t branch_j
+) {
+    if (!vctx || !x_m || !y_m || !a || !b) return -1;
     MetalContext *ctx = (MetalContext *)vctx;
-    return [ctx->walks_buf contents];
+    if ((size_t)idx >= ctx->total_walks) return -1;
+
+    uint32_t limbs = ctx->params.limbs;
+    size_t base = ((size_t)idx & ~(size_t)31u) * (size_t)limbs + ((size_t)idx & 31u);
+    uint32_t *x_dst = (uint32_t *)[ctx->x_m_buf contents];
+    uint32_t *y_dst = (uint32_t *)[ctx->y_m_buf contents];
+    uint32_t *a_dst = (uint32_t *)[ctx->a_buf contents];
+    uint32_t *b_dst = (uint32_t *)[ctx->b_buf contents];
+    for (uint32_t l = 0; l < limbs; l++) {
+        x_dst[base + (size_t)l * 32u] = x_m->v[l];
+        y_dst[base + (size_t)l * 32u] = y_m->v[l];
+        a_dst[base + (size_t)l * 32u] = a->v[l];
+        b_dst[base + (size_t)l * 32u] = b->v[l];
+    }
+    ((uint64_t *)[ctx->t_buf contents])[idx] = t;
+    ((uint64_t *)[ctx->steps_buf contents])[idx] = steps;
+    ((uint8_t *)[ctx->active_buf contents])[idx] = active;
+    ((uint8_t *)[ctx->branch_buf contents])[idx] = branch_j;
+    return 0;
+}
+
+int rhonet_metal_get_slot(
+    void *vctx,
+    uint32_t idx,
+    u192m *x_m,
+    u192m *y_m,
+    u192m *a,
+    u192m *b,
+    uint64_t *t,
+    uint64_t *steps,
+    uint8_t *active,
+    uint8_t *branch_j
+) {
+    if (!vctx) return -1;
+    MetalContext *ctx = (MetalContext *)vctx;
+    if ((size_t)idx >= ctx->total_walks) return -1;
+
+    uint32_t limbs = ctx->params.limbs;
+    size_t base = ((size_t)idx & ~(size_t)31u) * (size_t)limbs + ((size_t)idx & 31u);
+    if (x_m) {
+        memset(x_m, 0, sizeof(u192m));
+        const uint32_t *src = (const uint32_t *)[ctx->x_m_buf contents];
+        for (uint32_t l = 0; l < limbs; l++) x_m->v[l] = src[base + (size_t)l * 32u];
+    }
+    if (y_m) {
+        memset(y_m, 0, sizeof(u192m));
+        const uint32_t *src = (const uint32_t *)[ctx->y_m_buf contents];
+        for (uint32_t l = 0; l < limbs; l++) y_m->v[l] = src[base + (size_t)l * 32u];
+    }
+    if (a) {
+        memset(a, 0, sizeof(u192m));
+        const uint32_t *src = (const uint32_t *)[ctx->a_buf contents];
+        for (uint32_t l = 0; l < limbs; l++) a->v[l] = src[base + (size_t)l * 32u];
+    }
+    if (b) {
+        memset(b, 0, sizeof(u192m));
+        const uint32_t *src = (const uint32_t *)[ctx->b_buf contents];
+        for (uint32_t l = 0; l < limbs; l++) b->v[l] = src[base + (size_t)l * 32u];
+    }
+    if (t) *t = ((const uint64_t *)[ctx->t_buf contents])[idx];
+    if (steps) *steps = ((const uint64_t *)[ctx->steps_buf contents])[idx];
+    if (active) *active = ((const uint8_t *)[ctx->active_buf contents])[idx];
+    if (branch_j) *branch_j = ((const uint8_t *)[ctx->branch_buf contents])[idx];
+    return 0;
 }
 
 void *rhonet_metal_events_ptr(void *vctx) {
@@ -244,12 +377,19 @@ uint64_t rhonet_metal_run(void *vctx, uint32_t num_steps, uint32_t *out_events, 
         [enc setComputePipelineState:ctx->pipeline];
         [enc setBuffer:ctx->params_buf offset:0 atIndex:0];
         [enc setBuffer:ctx->table_buf offset:0 atIndex:1];
-        [enc setBuffer:ctx->walks_buf offset:0 atIndex:2];
-        [enc setBuffer:ctx->pref_buf offset:0 atIndex:3];
-        [enc setBuffer:ctx->events_buf offset:0 atIndex:4];
-        [enc setBuffer:ctx->ev_count_buf offset:0 atIndex:5];
-        [enc setBuffer:ctx->steps_lo_buf offset:0 atIndex:6];
-        [enc setBuffer:ctx->steps_hi_buf offset:0 atIndex:7];
+        [enc setBuffer:ctx->x_m_buf offset:0 atIndex:2];
+        [enc setBuffer:ctx->y_m_buf offset:0 atIndex:3];
+        [enc setBuffer:ctx->a_buf offset:0 atIndex:4];
+        [enc setBuffer:ctx->b_buf offset:0 atIndex:5];
+        [enc setBuffer:ctx->t_buf offset:0 atIndex:6];
+        [enc setBuffer:ctx->steps_buf offset:0 atIndex:7];
+        [enc setBuffer:ctx->active_buf offset:0 atIndex:8];
+        [enc setBuffer:ctx->branch_buf offset:0 atIndex:9];
+        [enc setBuffer:ctx->pref_buf offset:0 atIndex:10];
+        [enc setBuffer:ctx->events_buf offset:0 atIndex:11];
+        [enc setBuffer:ctx->ev_count_buf offset:0 atIndex:12];
+        [enc setBuffer:ctx->steps_lo_buf offset:0 atIndex:13];
+        [enc setBuffer:ctx->steps_hi_buf offset:0 atIndex:14];
 
         NSUInteger nthreads = ctx->params.num_threads;
         NSUInteger tg_size = [ctx->pipeline maxTotalThreadsPerThreadgroup];
@@ -295,7 +435,14 @@ void rhonet_metal_destroy(void *vctx) {
         ctx->pipeline = nil;
         ctx->params_buf = nil;
         ctx->table_buf = nil;
-        ctx->walks_buf = nil;
+        ctx->x_m_buf = nil;
+        ctx->y_m_buf = nil;
+        ctx->a_buf = nil;
+        ctx->b_buf = nil;
+        ctx->t_buf = nil;
+        ctx->steps_buf = nil;
+        ctx->active_buf = nil;
+        ctx->branch_buf = nil;
         ctx->pref_buf = nil;
         ctx->events_buf = nil;
         ctx->ev_count_buf = nil;

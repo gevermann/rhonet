@@ -2,41 +2,44 @@
 
 Drop-in native accelerators for `rhonet.ec.BatchWalker` implementing the exact
 `rhonet-v1` `r`-adding walk (bit-identical to `rhonet/ec.py` and verified against
-`spec/vectors.json` and `rounds/eccp97.json`).
+`spec/vectors.json`, `rounds/eccp97.json`, and 131-bit `Curve131Fixture`).
 
 ## Implementations
 
 - **`rhonet_cpu.c`** — 2-limb (`uint64_t[2]`) CIOS Montgomery arithmetic with
   Montgomery batch inversion (Binary Extended GCD) and `pthread` multi-threading.
   Builds on macOS (`librhonet_cpu.dylib`) and Linux (`librhonet_cpu.so`).
-- **`rhonet_metal.metal` + `rhonet_metal.m`** — Apple Silicon Metal GPU kernel
-  using 4-limb (`uint32_t[4]`) CIOS Montgomery arithmetic on native 32-bit GPU ALUs,
-  coalesced strided walk memory, zero-copy unified memory (`MTLResourceStorageModeShared`),
-  and uniform-exponent Fermat inversion (`p - 2`) with zero simdgroup divergence.
+- **`rhonet_metal.metal` + `rhonet_metal.m`** — Apple Silicon Metal GPU kernels
+  using 32-lane AoSoA limb-tiled unified memory (`MTLResourceStorageModeShared`),
+  low-register unrolled CIOS Montgomery multiplication, 1-byte `branch_j` storage,
+  and uniform-exponent Fermat inversion (`p - 2`) with zero simdgroup divergence:
+  - `rhonet_walk_kernel_4limb`: odd prime `p < 2^127`, `n < 2^128` (toy curves, **Exercise 97**, **ECCp-109**)
+  - `rhonet_walk_kernel_5limb`: odd prime `p < 2^159`, `n < 2^160` (**ECCp-131**)
 - **`fast_walker.py`** — Python `ctypes` wrappers (`NativeCpuWalker`, `NativeMetalWalker`)
   with the same checkpoint/opening interface as `rhonet.ec.BatchWalker`.
 
 ## Constraints
 
-- Odd prime field `p < 2^127` and group order `n < 2^128` (covers all toy curves,
-  **Exercise 97**, and **ECCp-109**; ECCp-131 will require a 3-limb / 5-limb variant).
 - Plain `r`-adding walk (`negation_map = false`), `1 <= w <= 63`, `1 <= v <= 63`.
+- C backend: `p < 2^127`, `n < 2^128`.
+- Metal backend: auto-selects 4-limb (`p < 2^127, n < 2^128`) or 5-limb (`p < 2^159, n < 2^160`, including ECCp-131), `r <= 256`.
 
 ## Build, Validate & Benchmark
 
 ```bash
 make -C native
-.venv/bin/python tests/test_native.py
+.venv/bin/python tests/test_native.py -v
 .venv/bin/python native/bench_and_validate.py
 ```
 
-Measured on Apple M6 (Exercise 97, 97-bit prime):
+Measured on Apple M6:
 
-| Backend | Throughput | Ratio vs. 1-core Python |
+| Challenge & Backend | Throughput | Ratio vs. 1-core Python |
 |---|---|---|
-| Python `BatchWalker` (1 core, `B=64`, end-to-end) | 0.84 M steps/s | 1.0× |
-| C 2-limb Montgomery (1 core, `B=128`, end-to-end) | 29.40 M steps/s | 34.9× |
-| C 2-limb Montgomery (12 cores, raw kernel) | 183.25 M steps/s | 217.5× (raw vs. 1c Py) |
-| Metal GPU (`4096t × B=32`, raw kernel, tiled starts) | 599.56 M steps/s | 711.6× (raw vs. 1c Py) |
+| ECCp-97: Python `BatchWalker` (1 core, `B=64`, end-to-end) | 0.83 M steps/s | 1.0× |
+| ECCp-97: C 2-limb Montgomery (1 core, `B=128`, end-to-end) | 31.85 M steps/s | 38.6× |
+| ECCp-97: C 2-limb Montgomery (12 cores, raw kernel) | 201.24 M steps/s | 243.6× (raw vs. 1c Py) |
+| ECCp-97: Metal 4-limb AoSoA32 (`8192t × B=32`, raw kernel) | **753.97 M steps/s** | **~908×** (raw vs. 1c Py) |
+| ECCp-131: Metal 5-limb AoSoA32 (`8192t × B=64`, raw kernel) | **485.70 M steps/s** | — |
 
-Note: the 12-core C and Metal GPU rows measure raw kernel stepping (without per-dispatch DP replacement or checkpoint hashing, which occur once per `2^20`–`2^29` steps on Exercise 97). During a bulk `step(k)` call (`k > 1`), any slot that finishes mid-call remains idle until the call returns and refills it.
+Note: the 12-core C and Metal GPU rows measure raw kernel stepping (without per-dispatch DP replacement or checkpoint hashing, which occur once per `2^20`–`2^32` steps). During a bulk `step(k)` call (`k > 1`), any slot that finishes mid-call remains idle until the call returns and refills it.
