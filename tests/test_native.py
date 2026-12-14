@@ -315,6 +315,25 @@ class NativeWalkerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 w.get_walk_state(0)
 
+    def test_refill_exception_preserves_dp_and_recovers_slot(self):
+        """If rng_t fails during refill after a DP, the next step() recovers both DP and slot."""
+        spec = ec.RoundSpec.from_dict(self.vec["round"])
+        table = ec.walk_table(spec)
+        pk = self.vec["identity"]["pubkey"]
+        expected_dp = self.vec["dp"]
+        t_dp = expected_dp["t"]
+        # First ID is t_dp, second is duplicate t_dp (raises), third is valid t_dp + 1
+        ids = iter([t_dp, t_dp, t_dp + 1])
+        w = fw.NativeCpuWalker(spec, table, pk, batch=1, rng_t=ids.__next__)
+        with self.assertRaises(ValueError):
+            w.step(expected_dp["steps"])
+        # Next call refills with t_dp + 1, returns the preserved DP, and advances the new walk.
+        recovered = w.step(5)
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0]["checkpoint_root"], expected_dp["checkpoint_root"])
+        self.assertEqual(w.get_walk_state(0)["t"], t_dp + 1)
+        self.assertEqual(w.steps_done, expected_dp["steps"] + 5)
+
     def test_metal_event_overflow_raises_and_invalidates_walker(self):
         if not self.has_metal:
             self.skipTest("Metal device not available")

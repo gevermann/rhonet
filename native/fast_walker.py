@@ -391,6 +391,8 @@ class NativeCpuWalker:
         self._events = (WalkEvent * max_events)()
         self.max_events = max_events
         self.checkpoints = {}
+        self._pending_refills = []
+        self._pending_dps = []
         self.steps_done = 0
         self.abandoned = 0
         for i in range(batch):
@@ -434,13 +436,21 @@ class NativeCpuWalker:
                 "active": int(st.active),
             }
 
+    def _drain_pending_refills_unlocked(self):
+        while self._pending_refills:
+            self._init_slot_unlocked(self._pending_refills[0])
+            self._pending_refills.pop(0)
+
     def step(self, num_steps: int = 1, auto_replace: bool = True):
         if type(num_steps) is not int or num_steps < 0:
             raise ValueError("num_steps must be a non-negative integer")
         if num_steps == 0:
             return []
         with self._lock:
-            found = []
+            if auto_replace and self._pending_refills:
+                self._drain_pending_refills_unlocked()
+            found = list(self._pending_dps)
+            self._pending_dps.clear()
             remaining = num_steps
             while remaining > 0:
                 chunk = min(remaining, UINT32_MAX)
@@ -462,7 +472,6 @@ class NativeCpuWalker:
                 if out_err.value != 0:
                     raise RuntimeError(f"rhonet_cpu_run_batch failed with error {out_err.value}")
                 self.steps_done += int(did)
-                slots_to_refill = []
                 for k in range(out_ev.value):
                     ev = self._events[k]
                     t = int(ev.t)
@@ -472,19 +481,21 @@ class NativeCpuWalker:
                         self.checkpoints[t].append([a, b, x, y])
                     elif ev.kind == EVENT_DP:
                         self.checkpoints[t].append([a, b, x, y])
-                        found.append({
+                        self._pending_dps.append({
                             "x": x, "y": y, "a": a, "b": b, "t": t, "steps": int(ev.steps),
                             "checkpoint_root": ec.checkpoint_root(self.checkpoints[t]),
                         })
                         if auto_replace:
-                            slots_to_refill.append(int(ev.walk_idx))
+                            self._pending_refills.append(int(ev.walk_idx))
                     elif ev.kind == EVENT_ABANDONED:
                         self.abandoned += 1
                         self.checkpoints.pop(t, None)
                         if auto_replace:
-                            slots_to_refill.append(int(ev.walk_idx))
-                for slot_idx in slots_to_refill:
-                    self._init_slot_unlocked(slot_idx)
+                            self._pending_refills.append(int(ev.walk_idx))
+                if auto_replace and self._pending_refills:
+                    self._drain_pending_refills_unlocked()
+                found.extend(self._pending_dps)
+                self._pending_dps.clear()
                 if out_iters.value == 0:
                     break
                 remaining -= out_iters.value
@@ -496,13 +507,13 @@ class NativeCpuWalker:
 
 
 class NativeMetalWalker:
-    """Apple Silicon Metal GPU walker backed by 32-lane AoSoA 4x32-bit (<=127-bit)
-    and 5x28-bit deferred-carry (<=135-bit, ECCp-131) Montgomery MSL kernels."""
+    """Apple Silicon Metal GPU walker backed by 32-lane AoSoA 4x32-bit (p < 2^127)
+    and 5x28-bit deferred-carry (p, n < 2^136; up to 136-bit, ECCp-131) MSL kernels."""
 
     def __init__(self, spec: ec.RoundSpec, table, pubkey_hex: str,
                  num_threads: int = 2048, batch_per_thread: int = 32,
                  rng_t=None, max_events: int = 262144, init_walks: bool = True):
-        # Auto-select 4x32-bit (<=127-bit) or 5x28-bit deferred-carry (<=135-bit, ECCp-131) kernel.
+        # Auto-select 4x32-bit (p < 2^127, n < 2^128) or 5x28-bit (p, n < 2^136, ECCp-131) kernel.
         if spec.curve.p < (1 << 127) and spec.curve.n < (1 << 128):
             limbs = 4
             limb_bits = 32
@@ -578,6 +589,8 @@ class NativeMetalWalker:
         self._events = (MetalWalkEvent * self.max_events).from_address(events_addr)
         self.device_name = self.lib.rhonet_metal_device_name(self.ctx).decode("utf-8")
         self.checkpoints = {}
+        self._pending_refills = []
+        self._pending_dps = []
         self.steps_done = 0
         self.abandoned = 0
         if init_walks:
@@ -690,6 +703,11 @@ class NativeMetalWalker:
                 "active": int(act.value),
             }
 
+    def _drain_pending_refills_unlocked(self):
+        while self._pending_refills:
+            self._init_slot_unlocked(self._pending_refills[0])
+            self._pending_refills.pop(0)
+
     def _run_once_unlocked(self, num_steps: int, auto_replace: bool):
         out_ev = ctypes.c_uint32(0)
         out_err = ctypes.c_int(0)
@@ -704,12 +722,11 @@ class NativeMetalWalker:
             ev_seen = out_ev.value
             self._close_unlocked()
             raise RuntimeError(
-                f"Metal event buffer overflow ({ev_seen} > {self.max_events}); "
+                f"Metal event buffer overflow (count={ev_seen}, max={self.max_events}); "
                 "walker invalidated to prevent corrupted checkpoint chains"
             )
         self.steps_done += int(did)
-        found = []
-        slots_to_refill = []
+        terminals = []
         for k in range(out_ev.value):
             ev = self._events[k]
             t = int(ev.t)
@@ -717,21 +734,29 @@ class NativeMetalWalker:
             x, y = ev.x.to_int(), ev.y.to_int()
             if ev.kind == EVENT_CHECKPOINT:
                 self.checkpoints[t].append([a, b, x, y])
-            elif ev.kind == EVENT_DP:
+            elif ev.kind in (EVENT_DP, EVENT_ABANDONED):
+                terminals.append((int(ev.walk_idx), int(ev.kind), t, int(ev.steps), a, b, x, y))
+        # Sort terminal events in descending walk_idx order so simultaneous multi-thread
+        # completions match ec.BatchWalker's deterministic replacement order.
+        terminals.sort(key=lambda item: -item[0])
+        for walk_idx, kind, t, steps, a, b, x, y in terminals:
+            if kind == EVENT_DP:
                 self.checkpoints[t].append([a, b, x, y])
-                found.append({
-                    "x": x, "y": y, "a": a, "b": b, "t": t, "steps": int(ev.steps),
+                self._pending_dps.append({
+                    "x": x, "y": y, "a": a, "b": b, "t": t, "steps": steps,
                     "checkpoint_root": ec.checkpoint_root(self.checkpoints[t]),
                 })
                 if auto_replace:
-                    slots_to_refill.append(int(ev.walk_idx))
-            elif ev.kind == EVENT_ABANDONED:
+                    self._pending_refills.append(walk_idx)
+            else:
                 self.abandoned += 1
                 self.checkpoints.pop(t, None)
                 if auto_replace:
-                    slots_to_refill.append(int(ev.walk_idx))
-        for slot_idx in slots_to_refill:
-            self._init_slot_unlocked(slot_idx)
+                    self._pending_refills.append(walk_idx)
+        if auto_replace and self._pending_refills:
+            self._drain_pending_refills_unlocked()
+        found = list(self._pending_dps)
+        self._pending_dps.clear()
         return found
 
     def step(self, num_steps: int = 1, auto_replace: bool = True):
@@ -744,6 +769,10 @@ class NativeMetalWalker:
         with self._lock:
             if not self.ctx:
                 raise RuntimeError("NativeMetalWalker is closed")
+            if auto_replace and self._pending_refills:
+                self._drain_pending_refills_unlocked()
+            found = list(self._pending_dps)
+            self._pending_dps.clear()
 
             # Worst-case events per walk over k steps is floor(k / 2^v) + 2
             # (at most ceil(k/2^v) checkpoints + 1 terminal DP/ABANDONED).
@@ -757,7 +786,6 @@ class NativeMetalWalker:
             else:
                 max_safe_steps = 1
 
-            found = []
             remaining = num_steps
             while remaining > 0:
                 chunk = min(remaining, max_safe_steps)

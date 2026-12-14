@@ -422,11 +422,13 @@ uint64_t rhonet_metal_run(void *vctx, uint32_t num_steps, uint32_t *out_events, 
 
         uint32_t ev = ev_meta[0];
         uint32_t overflow = ev_meta[1];
-        if (out_events) *out_events = ev;
         if (overflow != 0 || ev > ctx->params.max_events) {
             fprintf(stderr, "[rhonet_metal] event buffer overflow: count=%u max=%u sticky=%u\n",
                     ev, ctx->params.max_events, overflow);
+            if (out_events) *out_events = 0;
             if (out_err) *out_err = -2;
+        } else {
+            if (out_events) *out_events = ev;
         }
 
         uint32_t lo = *(uint32_t *)[ctx->steps_lo_buf contents];

@@ -43,4 +43,4 @@ Measured on Apple M6:
 | 131-bit (`Curve131Fixture`): Python `BatchWalker` (1 core, `B=64`, end-to-end) | 0.46 M steps/s | 1.0× |
 | 131-bit (`Curve131Fixture`): Metal 5×28-bit AoSoA32 (`8192t × B=32`, raw kernel) | **689.04 M steps/s** | **~1,498×** (raw vs. 1c Py) |
 
-Note: the 12-core C and Metal GPU rows measure raw kernel stepping (without per-dispatch DP replacement or checkpoint hashing, which occur once per `2^20`–`2^32` steps). During a bulk `step(k)` call (`k > 1`), any slot that finishes mid-call remains idle until the call returns and refills it.
+Note: the 12-core C and Metal GPU rows measure raw kernel stepping (without per-dispatch DP replacement or checkpoint hashing, which occur once per `2^20`–`2^32` steps). During a bulk `step(k)` call (`k > 1`), any slot that finishes mid-dispatch stays idle until the next internal dispatch boundary refills it.
