@@ -105,6 +105,16 @@ typedef struct {
 
 void rhonet_metal_destroy(void *vctx);
 
+#define RHONET_METAL_ABI_VERSION 2u
+
+uint32_t rhonet_metal_abi_version(void) {
+    return RHONET_METAL_ABI_VERSION;
+}
+
+uint32_t rhonet_metal_params_size(void) {
+    return (uint32_t)sizeof(MetalCurveParams);
+}
+
 int rhonet_metal_has_device(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();

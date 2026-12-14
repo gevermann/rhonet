@@ -316,23 +316,25 @@ class NativeWalkerTests(unittest.TestCase):
                 w.get_walk_state(0)
 
     def test_refill_exception_preserves_dp_and_recovers_slot(self):
-        """If rng_t fails during refill after a DP, the next step() recovers both DP and slot."""
+        """If rng_t fails during refill after a DP (including across multiple chunks),
+        all completed DPs are preserved and returned on the next successful step()."""
         spec = ec.RoundSpec.from_dict(self.vec["round"])
         table = ec.walk_table(spec)
         pk = self.vec["identity"]["pubkey"]
         expected_dp = self.vec["dp"]
         t_dp = expected_dp["t"]
-        # First ID is t_dp, second is duplicate t_dp (raises), third is valid t_dp + 1
-        ids = iter([t_dp, t_dp, t_dp + 1])
-        w = fw.NativeCpuWalker(spec, table, pk, batch=1, rng_t=ids.__next__)
+        # Two-completion multi-chunk test (max_events=1 forces chunking):
+        # walk t_dp completes & refills with t_dp+1, then t_dp+1 completes & raises on duplicate t_dp+1.
+        ids = iter([t_dp, t_dp + 1, t_dp + 1, t_dp + 2])
+        w = fw.NativeCpuWalker(spec, table, pk, batch=1, rng_t=ids.__next__, max_events=1)
         with self.assertRaises(ValueError):
-            w.step(expected_dp["steps"])
-        # Next call refills with t_dp + 1, returns the preserved DP, and advances the new walk.
+            w.step(5000)
         recovered = w.step(5)
-        self.assertEqual(len(recovered), 1)
+        self.assertGreaterEqual(len(recovered), 2)
+        self.assertEqual(recovered[0]["t"], t_dp)
         self.assertEqual(recovered[0]["checkpoint_root"], expected_dp["checkpoint_root"])
-        self.assertEqual(w.get_walk_state(0)["t"], t_dp + 1)
-        self.assertEqual(w.steps_done, expected_dp["steps"] + 5)
+        self.assertEqual(recovered[1]["t"], t_dp + 1)
+        self.assertEqual(w.get_walk_state(0)["t"], t_dp + 2)
 
     def test_metal_event_overflow_raises_and_invalidates_walker(self):
         if not self.has_metal:

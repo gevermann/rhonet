@@ -13,6 +13,7 @@ abandoned becomes inactive until the dispatch returns and refills it (when
 """
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 import sys
 import threading
@@ -293,6 +294,23 @@ def load_metal_lib():
         if sys.platform != "darwin":
             raise RuntimeError("Metal backend is only available on macOS")
         lib = ctypes.CDLL(str(NATIVE_DIR / "librhonet_metal.dylib"))
+        try:
+            lib.rhonet_metal_abi_version.argtypes = []
+            lib.rhonet_metal_abi_version.restype = ctypes.c_uint32
+            lib.rhonet_metal_params_size.argtypes = []
+            lib.rhonet_metal_params_size.restype = ctypes.c_uint32
+        except AttributeError as exc:
+            raise RuntimeError(
+                "librhonet_metal.dylib is outdated (missing ABI version symbols); run `make -C native`"
+            ) from exc
+        abi = lib.rhonet_metal_abi_version()
+        psz = lib.rhonet_metal_params_size()
+        expected_psz = ctypes.sizeof(MetalCurveParams)
+        if abi != 2 or psz != expected_psz:
+            raise RuntimeError(
+                f"librhonet_metal.dylib ABI mismatch (got abi={abi}, params_size={psz}; "
+                f"expected abi=2, params_size={expected_psz}); run `make -C native`"
+            )
         lib.rhonet_metal_has_device.argtypes = []
         lib.rhonet_metal_has_device.restype = ctypes.c_int
         lib.rhonet_metal_create.argtypes = [
@@ -392,7 +410,7 @@ class NativeCpuWalker:
         self._events = (WalkEvent * max_events)()
         self.max_events = max_events
         self.checkpoints = {}
-        self._pending_refills = []
+        self._pending_refills = deque()
         self._pending_dps = []
         self.steps_done = 0
         self.abandoned = 0
@@ -440,7 +458,7 @@ class NativeCpuWalker:
     def _drain_pending_refills_unlocked(self):
         while self._pending_refills:
             self._init_slot_unlocked(self._pending_refills[0])
-            self._pending_refills.pop(0)
+            self._pending_refills.popleft()
 
     def step(self, num_steps: int = 1, auto_replace: bool = True):
         if type(num_steps) is not int or num_steps < 0:
@@ -450,8 +468,6 @@ class NativeCpuWalker:
         with self._lock:
             if auto_replace and self._pending_refills:
                 self._drain_pending_refills_unlocked()
-            found = list(self._pending_dps)
-            self._pending_dps.clear()
             remaining = num_steps
             while remaining > 0:
                 chunk = min(remaining, UINT32_MAX)
@@ -495,11 +511,11 @@ class NativeCpuWalker:
                             self._pending_refills.append(int(ev.walk_idx))
                 if auto_replace and self._pending_refills:
                     self._drain_pending_refills_unlocked()
-                found.extend(self._pending_dps)
-                self._pending_dps.clear()
                 if out_iters.value == 0:
                     break
                 remaining -= out_iters.value
+            found = list(self._pending_dps)
+            self._pending_dps.clear()
             return found
 
     def open_segment(self, t: int, segment: int):
@@ -592,7 +608,7 @@ class NativeMetalWalker:
         self._events = (MetalWalkEvent * self.max_events).from_address(events_addr)
         self.device_name = self.lib.rhonet_metal_device_name(self.ctx).decode("utf-8")
         self.checkpoints = {}
-        self._pending_refills = []
+        self._pending_refills = deque()
         self._pending_dps = []
         self.steps_done = 0
         self.abandoned = 0
@@ -709,7 +725,7 @@ class NativeMetalWalker:
     def _drain_pending_refills_unlocked(self):
         while self._pending_refills:
             self._init_slot_unlocked(self._pending_refills[0])
-            self._pending_refills.pop(0)
+            self._pending_refills.popleft()
 
     def _run_once_unlocked(self, num_steps: int, auto_replace: bool):
         out_ev = ctypes.c_uint32(0)
@@ -722,10 +738,9 @@ class NativeMetalWalker:
             self._close_unlocked()
             raise RuntimeError("Metal command buffer execution failed; walker invalidated")
         if out_err.value == -2 or out_ev.value > self.max_events:
-            ev_seen = out_ev.value
             self._close_unlocked()
             raise RuntimeError(
-                f"Metal event buffer overflow (count={ev_seen}, max={self.max_events}); "
+                f"Metal event buffer overflow (max={self.max_events}); "
                 "walker invalidated to prevent corrupted checkpoint chains"
             )
         self.steps_done += int(did)
@@ -739,9 +754,10 @@ class NativeMetalWalker:
                 self.checkpoints[t].append([a, b, x, y])
             elif ev.kind in (EVENT_DP, EVENT_ABANDONED):
                 terminals.append((int(ev.walk_idx), int(ev.kind), t, int(ev.steps), a, b, x, y))
-        # Sort terminal events in descending walk_idx order so simultaneous multi-thread
-        # completions match ec.BatchWalker's deterministic replacement order.
-        terminals.sort(key=lambda item: -item[0])
+        # On single-step dispatches, sort simultaneous multi-thread completions in
+        # descending walk_idx order to match ec.BatchWalker's deterministic replacement order.
+        if num_steps == 1 and len(terminals) > 1:
+            terminals.sort(key=lambda item: -item[0])
         for walk_idx, kind, t, steps, a, b, x, y in terminals:
             if kind == EVENT_DP:
                 self.checkpoints[t].append([a, b, x, y])
@@ -758,9 +774,6 @@ class NativeMetalWalker:
                     self._pending_refills.append(walk_idx)
         if auto_replace and self._pending_refills:
             self._drain_pending_refills_unlocked()
-        found = list(self._pending_dps)
-        self._pending_dps.clear()
-        return found
 
     def step(self, num_steps: int = 1, auto_replace: bool = True):
         if type(num_steps) is not int or num_steps < 0:
@@ -774,8 +787,6 @@ class NativeMetalWalker:
                 raise RuntimeError("NativeMetalWalker is closed")
             if auto_replace and self._pending_refills:
                 self._drain_pending_refills_unlocked()
-            found = list(self._pending_dps)
-            self._pending_dps.clear()
 
             # Worst-case events per walk over k steps is floor(k / 2^v) + 2
             # (at most ceil(k/2^v) checkpoints + 1 terminal DP/ABANDONED).
@@ -792,8 +803,10 @@ class NativeMetalWalker:
             remaining = num_steps
             while remaining > 0:
                 chunk = min(remaining, max_safe_steps)
-                found.extend(self._run_once_unlocked(chunk, auto_replace=auto_replace))
+                self._run_once_unlocked(chunk, auto_replace=auto_replace)
                 remaining -= chunk
+            found = list(self._pending_dps)
+            self._pending_dps.clear()
             return found
 
     def open_segment(self, t: int, segment: int):

@@ -622,10 +622,9 @@ inline u140m mont_reduce28(u140m a, u140m p, uint n0inv28) {
     return res;
 }
 
-/* Constant-time Bernstein-Yang divsteps28 modular inversion in Montgomery form.
+/* Fixed-round Bernstein-Yang divsteps28 modular inversion in Montgomery form.
  * Maps x_m = x*R (in [1, 2p)) -> x^{-1}*R (in [0, 2p)) using ~3.1x fewer ALU
- * cycles than Fermat inversion (159 M inv/s vs 51.6 M inv/s on Apple M6) with
- * zero simdgroup divergence. */
+ * cycles than Fermat inversion (159 M inv/s vs 51.6 M inv/s on Apple M6). */
 inline u140m mont_inv28_divsteps(u140m x_m, u140m p, u140m r3_m, uint n0inv28, uint p_bits) {
     if (u140_ge(x_m, p)) x_m = u140_sub(x_m, p);
 
