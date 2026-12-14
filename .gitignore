@@ -16,3 +16,7 @@ public/epochs/*.tmp
 
 # operator secrets, never committed
 deploy/tunnel.token
+
+# native build artifacts
+native/*.dylib
+native/*.so
