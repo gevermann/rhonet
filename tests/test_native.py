@@ -168,6 +168,26 @@ class NativeWalkerTests(unittest.TestCase):
                     (px, py, pa, pb, pt, psteps),
                 )
 
+        # Also verify end-to-end 131-bit DPs, checkpoints, and ec.verify_segment
+        spec131_dp = ec.RoundSpec(
+            round_id="eccp131-dp-test", curve=c131,
+            qx=557043987402953225629657222152526351658,
+            qy=1724629916988297244115143559701219897914,
+            bits=131, w=8, r=32, ticket_d=9, credit_unit_log2=8,
+            spot_check_rate=32, epoch_seconds=3600, quota_dps_per_epoch_base=2048,
+            prize_pool_usdc=0.0, max_walk_len_log2=11, v=4,
+        )
+        tbl_dp = ec.walk_table(spec131_dp)
+        with fw.NativeMetalWalker(spec131_dp, tbl_dp, pk, num_threads=2, batch_per_thread=8,
+                                  rng_t=itertools.count(0).__next__) as w:
+            found = w.step(512)
+            self.assertGreaterEqual(len(found), 5)
+            for dp in found[:5]:
+                segs = (dp["steps"] + 15) // 16
+                for seg in range(segs):
+                    ok, _ = ec.verify_segment(spec131_dp, tbl_dp, pk, dp, seg, w.open_segment(dp["t"], seg))
+                    self.assertTrue(ok, f"131-bit segment {seg} failed verify_segment")
+
     def test_auto_replace_and_all_segments_verify(self):
         spec = ec.RoundSpec.load(str(ROOT / "rounds/r32.json"))
         table = ec.walk_table(spec)

@@ -38,6 +38,25 @@ class U128(ctypes.Structure):
     def from_int(cls, val: int) -> "U128":
         return cls(val & 0xFFFFFFFFFFFFFFFF, (val >> 64) & 0xFFFFFFFFFFFFFFFF)
 
+    @classmethod
+    def from_int_28(cls, val: int) -> "U192":
+        """Pack a non-negative integer (< 2^140) into 5 x 28-bit limbs."""
+        m = 0x0FFFFFFF
+        return cls((
+            val & m,
+            (val >> 28) & m,
+            (val >> 56) & m,
+            (val >> 84) & m,
+            (val >> 112) & m,
+            0,
+        ))
+
+    def to_int_28(self) -> int:
+        out = 0
+        for i in range(4, -1, -1):
+            out = (out << 28) | int(self.v[i])
+        return out
+
     def to_int(self) -> int:
         return (int(self.hi) << 64) | int(self.lo)
 
@@ -55,6 +74,25 @@ class U192(ctypes.Structure):
             (val >> 128) & 0xFFFFFFFF,
             (val >> 160) & 0xFFFFFFFF,
         ))
+
+    @classmethod
+    def from_int_28(cls, val: int) -> "U192":
+        """Pack a non-negative integer (< 2^140) into 5 x 28-bit limbs."""
+        m = 0x0FFFFFFF
+        return cls((
+            val & m,
+            (val >> 28) & m,
+            (val >> 56) & m,
+            (val >> 84) & m,
+            (val >> 112) & m,
+            0,
+        ))
+
+    def to_int_28(self) -> int:
+        out = 0
+        for i in range(4, -1, -1):
+            out = (out << 28) | int(self.v[i])
+        return out
 
     def to_int(self) -> int:
         out = 0
@@ -213,14 +251,15 @@ def _build_table(spec: ec.RoundSpec, table):
     return arr
 
 
-def _build_metal_table(spec: ec.RoundSpec, table, r_bits: int):
+def _build_metal_table(spec: ec.RoundSpec, table, r_bits: int, limbs: int):
     p = spec.curve.p
+    pack = U192.from_int_28 if limbs == 5 else U192.from_int
     arr = (TableEntryWire * len(table))()
     for i, (rx, ry, cj, dj) in enumerate(table):
-        arr[i].rx_m = U192.from_int(_to_mont(rx, p, r_bits))
-        arr[i].ry_m = U192.from_int(_to_mont(ry, p, r_bits))
-        arr[i].cj = U192.from_int(cj)
-        arr[i].dj = U192.from_int(dj)
+        arr[i].rx_m = pack(_to_mont(rx, p, r_bits))
+        arr[i].ry_m = pack(_to_mont(ry, p, r_bits))
+        arr[i].cj = pack(cj)
+        arr[i].dj = pack(dj)
     return arr
 
 
@@ -478,13 +517,15 @@ class NativeMetalWalker:
     def __init__(self, spec: ec.RoundSpec, table, pubkey_hex: str,
                  num_threads: int = 2048, batch_per_thread: int = 32,
                  rng_t=None, max_events: int = 262144, init_walks: bool = True):
-        # Auto-select 4-limb (<=127-bit) or 5-limb (<=159-bit, ECCp-131) kernel.
+        # Auto-select 4x32-bit (<=127-bit) or 5x28-bit deferred-carry (<=135-bit, ECCp-131) kernel.
         if spec.curve.p < (1 << 127) and spec.curve.n < (1 << 128):
             limbs = 4
+            r_bits = 128
             _validate_spec_and_table(spec, table, max_p_bits=127, max_n_bits=128, max_r=256)
         else:
             limbs = 5
-            _validate_spec_and_table(spec, table, max_p_bits=159, max_n_bits=160, max_r=256)
+            r_bits = 140
+            _validate_spec_and_table(spec, table, max_p_bits=136, max_n_bits=136, max_r=256)
 
         if type(num_threads) is not int or not (1 <= num_threads <= UINT32_MAX):
             raise ValueError(f"num_threads must be an int in [1, {UINT32_MAX}]")
@@ -502,8 +543,10 @@ class NativeMetalWalker:
         self.spec = spec
         self.p = spec.curve.p
         self.limbs = limbs
-        self.r_bits = 32 * limbs
+        self.r_bits = r_bits
         self.r_inv = pow(1 << self.r_bits, -1, self.p)
+        self._pack = U192.from_int_28 if limbs == 5 else U192.from_int
+        self._unpack = (lambda u: u.to_int_28()) if limbs == 5 else (lambda u: u.to_int())
         self.pubkey = pubkey_hex
         self.num_threads = num_threads
         self.batch_per_thread = batch_per_thread
@@ -515,10 +558,10 @@ class NativeMetalWalker:
         one_m, _, _, n0inv32 = _mont_constants(self.p, self.r_bits)
         pm2 = self.p - 2
         self.params = MetalCurveParams(
-            p=U192.from_int(self.p),
-            n=U192.from_int(spec.curve.n),
+            p=self._pack(self.p),
+            n=self._pack(spec.curve.n),
             p_minus_2=U192.from_int(pm2),
-            one_m=U192.from_int(one_m),
+            one_m=self._pack(one_m),
             n0inv32=n0inv32,
             p_bits=pm2.bit_length(),
             w=spec.w,
@@ -533,7 +576,7 @@ class NativeMetalWalker:
             limbs=limbs,
             _pad=0,
         )
-        self.table_arr = _build_metal_table(spec, table, self.r_bits)
+        self.table_arr = _build_metal_table(spec, table, self.r_bits, limbs)
         shader_path = str(NATIVE_DIR / "rhonet_metal.metal").encode("utf-8")
         self.ctx = self.lib.rhonet_metal_create(
             shader_path, ctypes.byref(self.params), self.table_arr, len(table)
@@ -569,10 +612,10 @@ class NativeMetalWalker:
 
     def _write_slot_unlocked(self, idx: int, a: int, b: int, x: int, y: int, t: int,
                              steps: int = 0, active: int = 1):
-        x_m = U192.from_int(_to_mont(x, self.p, self.r_bits))
-        y_m = U192.from_int(_to_mont(y, self.p, self.r_bits))
-        ua = U192.from_int(a)
-        ub = U192.from_int(b)
+        x_m = self._pack(_to_mont(x, self.p, self.r_bits))
+        y_m = self._pack(_to_mont(y, self.p, self.r_bits))
+        ua = self._pack(a)
+        ub = self._pack(b)
         branch_j = ec.branch_index(x, self.spec.r, self.spec.w)
         rc = self.lib.rhonet_metal_set_slot(
             self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
@@ -639,14 +682,14 @@ class NativeMetalWalker:
             )
             if rc != 0:
                 raise RuntimeError(f"rhonet_metal_get_slot failed for idx={idx}")
-            x_norm = (x_m.to_int() * self.r_inv) % self.p
-            y_norm = (y_m.to_int() * self.r_inv) % self.p
+            x_norm = (self._unpack(x_m) * self.r_inv) % self.p
+            y_norm = (self._unpack(y_m) * self.r_inv) % self.p
             return {
                 "x_norm": x_norm,
                 "y_norm": y_norm,
-                "y_m": y_m.to_int(),
-                "a": ua.to_int(),
-                "b": ub.to_int(),
+                "y_m": self._unpack(y_m),
+                "a": self._unpack(ua),
+                "b": self._unpack(ub),
                 "t": int(t.value),
                 "steps": int(steps.value),
                 "active": int(act.value),
