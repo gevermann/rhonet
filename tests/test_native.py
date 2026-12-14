@@ -1,4 +1,5 @@
 """Standalone conformance and edge-case tests for native C and Metal walkers."""
+import copy
 import itertools
 import json
 import subprocess
@@ -13,31 +14,16 @@ from rhonet import ec
 from native import fast_walker as fw
 
 
-def _ensure_built():
-    ext = "dylib" if sys.platform == "darwin" else "so"
-    if not (ROOT / "native" / f"librhonet_cpu.{ext}").exists():
-        subprocess.run(["make", "-C", str(ROOT / "native")], check=True)
-
-
-def _metal_available():
-    if sys.platform != "darwin":
-        return False
-    try:
-        spec = ec.RoundSpec.load(str(ROOT / "rounds/r32.json"))
-        table = ec.walk_table(spec)
-        w = fw.NativeMetalWalker(spec, table, "00" * 32, num_threads=1, batch_per_thread=1,
-                                 rng_t=itertools.count(0).__next__)
-        w.close()
-        return True
-    except Exception:
-        return False
+def _build_native():
+    # Always invoke make so source edits rebuild stale shared libraries.
+    subprocess.run(["make", "-C", str(ROOT / "native")], check=True)
 
 
 class NativeWalkerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        _ensure_built()
-        cls.has_metal = _metal_available()
+        _build_native()
+        cls.has_metal = fw.metal_has_device()
         with open(ROOT / "spec/vectors.json") as f:
             cls.vec = json.load(f)
 
@@ -64,12 +50,12 @@ class NativeWalkerTests(unittest.TestCase):
             w = self._make_walker(backend, spec, table, pk, 1, iter([trace["t"]]).__next__)
             try:
                 for step_idx in range(trace["steps"]):
-                    w.walks[0].active = 1
+                    w._walks[0].active = 1
                     w.step(1, auto_replace=False)
-                    st = w.walks[0]
-                    got_y = (st.y_m.to_int() * R_inv) % spec.curve.p
+                    st = w.get_walk_state(0)
+                    got_y = (st["y_m"] * R_inv) % spec.curve.p
                     self.assertEqual(
-                        [st.a.to_int(), st.b.to_int(), st.x_norm.to_int(), got_y],
+                        [st["a"], st["b"], st["x_norm"], got_y],
                         trace["states"][step_idx + 1],
                         f"{backend} trace mismatch at step {step_idx + 1}",
                     )
@@ -98,6 +84,20 @@ class NativeWalkerTests(unittest.TestCase):
                 if backend == "metal":
                     w.close()
 
+    def test_cpu_headroom_resumes_all_requested_steps(self):
+        """With max_events == batch (1), step(240) must drain events and finish all 240 steps."""
+        spec = ec.RoundSpec.from_dict(self.vec["round"])
+        table = ec.walk_table(spec)
+        pk = self.vec["identity"]["pubkey"]
+        expected_dp = self.vec["dp"]
+        t_dp = expected_dp["t"]
+        t_gen = itertools.chain([t_dp], itertools.count(t_dp + 1000))
+        w = fw.NativeCpuWalker(spec, table, pk, batch=1, rng_t=t_gen.__next__, max_events=1)
+        found = w.step(expected_dp["steps"])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["checkpoint_root"], expected_dp["checkpoint_root"])
+        self.assertEqual(w.steps_done, expected_dp["steps"])
+
     def test_eccp97_bit_exact(self):
         spec = ec.RoundSpec.load(str(ROOT / "rounds/eccp97.json"))
         table = ec.walk_table(spec)
@@ -119,10 +119,10 @@ class NativeWalkerTests(unittest.TestCase):
                 w.step(STEPS)
                 for i in range(B):
                     px, py, pa, pb, pt, psteps = py_w.walks[i]
-                    st = w.walks[i]
-                    gy = (st.y_m.to_int() * R_inv) % spec.curve.p
+                    st = w.get_walk_state(i)
+                    gy = (st["y_m"] * R_inv) % spec.curve.p
                     self.assertEqual(
-                        (st.x_norm.to_int(), gy, st.a.to_int(), st.b.to_int(), st.t, st.steps),
+                        (st["x_norm"], gy, st["a"], st["b"], st["t"], st["steps"]),
                         (px, py, pa, pb, pt, psteps),
                     )
             finally:
@@ -154,53 +154,93 @@ class NativeWalkerTests(unittest.TestCase):
                 if backend == "metal":
                     w.close()
 
-    def test_degenerate_rx_equals_x1_abandoned(self):
+    def test_degenerate_rx_equals_x1_abandoned_and_telemetry_matches_reference(self):
         spec = ec.RoundSpec.load(str(ROOT / "rounds/r32.json"))
         table = ec.walk_table(spec)
         pk = "44" * 32
-        # Find a table entry R_j whose branch_index(R_j.x) == j, or construct state with x == R_j.x
-        # Pick any j and set a walk's x to R_j.x; find one where branch_index(R_j.x) == j
-        # If none, we can pick a custom 1-entry table or check all 32 entries.
-        # Even simpler: check if we find one, or make a minimal table of identical R_0.
         rx, ry, cj, dj = table[0]
         const_table = [(rx, ry, cj, dj)] * len(table)
 
         for backend in self._backends():
             w = self._make_walker(backend, spec, const_table, pk, 2, itertools.count(0).__next__)
             try:
-                # Force slot 0 to have x = rx, y = ry (so Rx == x1 -> degenerate -> abandoned)
-                w.walks[0].x_m = fw.U128.from_int(fw._to_mont(rx, spec.curve.p))
-                w.walks[0].y_m = fw.U128.from_int(fw._to_mont(ry, spec.curve.p))
-                w.walks[0].x_norm = fw.U128.from_int(rx)
+                w._walks[0].x_m = fw.U128.from_int(fw._to_mont(rx, spec.curve.p))
+                w._walks[0].y_m = fw.U128.from_int(fw._to_mont(ry, spec.curve.p))
+                w._walks[0].x_norm = fw.U128.from_int(rx)
                 w.step(1, auto_replace=False)
                 self.assertEqual(w.abandoned, 1)
-                self.assertEqual(w.walks[0].active, 0)
+                self.assertEqual(w.get_walk_state(0)["active"], 0)
+                # Matches ec.BatchWalker: both active slots in the batch count toward steps_done.
+                self.assertEqual(w.steps_done, 2)
             finally:
                 if backend == "metal":
                     w.close()
 
-    def test_parameter_validation_and_close_safety(self):
+    def test_validation_bounds_and_copy_and_t_reuse(self):
         spec = ec.RoundSpec.load(str(ROOT / "rounds/r32.json"))
         table = ec.walk_table(spec)
         pk = "55" * 32
 
+        # Short table rejected
+        with self.assertRaises(ValueError):
+            fw.NativeCpuWalker(spec, table[:-1], pk, batch=1, rng_t=itertools.count(0).__next__)
+
+        # max_events < batch rejected
         with self.assertRaises(ValueError):
             fw.NativeCpuWalker(spec, table, pk, batch=16, rng_t=itertools.count(0).__next__, max_events=8)
 
+        # Duplicate walk identifier rejected
+        with self.assertRaises(ValueError):
+            fw.NativeCpuWalker(spec, table, pk, batch=2, rng_t=iter([7, 7]).__next__)
+
+        # Out-of-range walk identifier rejected
+        with self.assertRaises(ValueError):
+            fw.NativeCpuWalker(spec, table, pk, batch=1, rng_t=iter([1 << 63]).__next__)
+
+        # Negative num_steps rejected and copy disallowed
+        w_cpu = fw.NativeCpuWalker(spec, table, pk, batch=1, rng_t=itertools.count(0).__next__)
+        with self.assertRaises(ValueError):
+            w_cpu.step(-1)
+        with self.assertRaises(TypeError):
+            copy.copy(w_cpu)
+
+        # Directly-constructed composite-modulus spec rejected
+        bad_curve = ec.Curve(p=15, a=1, b=1, n=13, gx=1, gy=1)
+        bad_spec = ec.RoundSpec(
+            round_id="bad", curve=bad_curve, qx=1, qy=1, bits=4, w=1, r=2,
+            ticket_d=2, credit_unit_log2=1, spot_check_rate=1, epoch_seconds=1,
+            quota_dps_per_epoch_base=1, prize_pool_usdc=0.0, max_walk_len_log2=3, v=1,
+        )
+        with self.assertRaises(ValueError):
+            fw.NativeCpuWalker(bad_spec, [(1, 1, 1, 1), (2, 2, 1, 1)], pk, batch=1,
+                               rng_t=itertools.count(0).__next__)
+
         if self.has_metal:
+            # Missing rng_t with init_walks=True rejected before creating context
+            with self.assertRaises(TypeError):
+                fw.NativeMetalWalker(spec, table, pk, num_threads=1, batch_per_thread=1,
+                                     rng_t=None, init_walks=True)
+
+            # Oversized dimensions rejected
+            with self.assertRaises(ValueError):
+                fw.NativeMetalWalker(spec, table, pk, num_threads=1 << 32, batch_per_thread=1,
+                                     rng_t=itertools.count(0).__next__)
+
             w = fw.NativeMetalWalker(spec, table, pk, num_threads=1, batch_per_thread=1,
                                      rng_t=itertools.count(0).__next__)
+            with self.assertRaises(TypeError):
+                copy.copy(w)
             w.close()
-            self.assertIsNone(w.walks)
-            self.assertIsNone(w.events)
+            self.assertIsNone(w._walks)
+            self.assertIsNone(w._events)
             with self.assertRaises(RuntimeError):
                 w.step(1)
             with self.assertRaises(RuntimeError):
-                w.set_slot(0, 1, 1, spec.curve.gx, spec.curve.gy, 0)
+                w.get_walk_state(0)
 
-    def test_metal_event_overflow_raises(self):
+    def test_metal_event_overflow_raises_and_invalidates_walker(self):
         if not self.has_metal:
-            self.skipTest("Metal not available")
+            self.skipTest("Metal device not available")
         spec = ec.RoundSpec.load(str(ROOT / "rounds/r32.json"))
         table = ec.walk_table(spec)
         pk = "66" * 32
@@ -209,6 +249,10 @@ class NativeWalkerTests(unittest.TestCase):
                                   rng_t=itertools.count(0).__next__, max_events=1) as w:
             with self.assertRaises(RuntimeError):
                 w.step(1 << spec.v)
+            # Walker MUST be invalidated after overflow so corrupted chains cannot be used.
+            self.assertIsNone(w.ctx)
+            with self.assertRaises(RuntimeError):
+                w.step(1)
 
 
 if __name__ == "__main__":

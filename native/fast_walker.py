@@ -4,11 +4,18 @@ Apple Silicon Metal (4-limb Montgomery GPU) walker kernels.
 Both backends implement the exact rhonet-v1 step function and produce
 bit-identical trajectories, checkpoints, and distinguished points to
 rhonet.ec.BatchWalker.
+
+Note on bulk dispatches (`step(num_steps)` with `num_steps > 1`):
+Within a single native dispatch, a slot that hits a distinguished point or is
+abandoned becomes inactive until the dispatch returns and refills it (when
+`auto_replace=True`). Call `step(1)` for exact per-step replacement parity with
+`ec.BatchWalker.step()`.
 """
 from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 from pathlib import Path
 
 from rhonet import ec
@@ -18,6 +25,10 @@ NATIVE_DIR = Path(__file__).resolve().parent
 EVENT_CHECKPOINT = 1
 EVENT_DP = 2
 EVENT_ABANDONED = 3
+
+UINT32_MAX = 0xFFFFFFFF
+INT32_MAX = 0x7FFFFFFF
+MAX_WALK_T = (1 << 63) - 1
 
 
 class U128(ctypes.Structure):
@@ -102,7 +113,9 @@ class WalkEvent(ctypes.Structure):
     ]
 
 
-def _validate_spec_for_native(spec: ec.RoundSpec):
+def _validate_spec_and_table(spec: ec.RoundSpec, table):
+    # Always validate directly-constructed specs (primality, v <= w, r power of 2, etc.)
+    spec.validate(deep=False)
     if spec.negation_map:
         raise ValueError("native kernels only support plain r-adding walks (negation_map=False)")
     p, n = spec.curve.p, spec.curve.n
@@ -114,8 +127,20 @@ def _validate_spec_for_native(spec: ec.RoundSpec):
         raise ValueError("native kernel requires 1 <= w <= 63")
     if not (1 <= spec.v <= 63):
         raise ValueError("native kernel requires 1 <= v <= 63")
+    if spec.r > (1 << 31):
+        raise ValueError("native kernel requires r <= 2^31")
     if ec.MAX_REPLAY_STEPS(spec) >= (1 << 64):
         raise ValueError("native kernel requires MAX_REPLAY_STEPS(spec) < 2^64")
+    if len(table) != spec.r:
+        raise ValueError(f"walk table length ({len(table)}) must equal spec.r ({spec.r})")
+
+
+def _validate_t(t, checkpoints: dict) -> int:
+    if type(t) is not int or not (0 <= t <= MAX_WALK_T):
+        raise ValueError(f"walk identifier t must be a 63-bit non-negative int, got {t!r}")
+    if t in checkpoints:
+        raise ValueError(f"walk identifier t={t} is already active or retained in checkpoints")
+    return t
 
 
 def _mont_constants(p: int):
@@ -160,6 +185,8 @@ def load_cpu_lib():
             ctypes.POINTER(WalkEvent),
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_int),
         ]
         lib.rhonet_cpu_run_batch.restype = ctypes.c_uint64
         lib.rhonet_cpu_run_mt.argtypes = [
@@ -184,6 +211,8 @@ def load_metal_lib():
         if sys.platform != "darwin":
             raise RuntimeError("Metal backend is only available on macOS")
         lib = ctypes.CDLL(str(NATIVE_DIR / "librhonet_metal.dylib"))
+        lib.rhonet_metal_has_device.argtypes = []
+        lib.rhonet_metal_has_device.restype = ctypes.c_int
         lib.rhonet_metal_create.argtypes = [
             ctypes.c_char_p,
             ctypes.POINTER(MetalCurveParams),
@@ -210,17 +239,28 @@ def load_metal_lib():
     return _METAL_LIB
 
 
+def metal_has_device() -> bool:
+    """Return True if macOS reports a Metal GPU device; False on non-macOS or headless/sandbox."""
+    if sys.platform != "darwin":
+        return False
+    lib = load_metal_lib()
+    return bool(lib.rhonet_metal_has_device())
+
+
 class NativeCpuWalker:
     """Drop-in accelerated BatchWalker backed by 2-limb Montgomery C kernel."""
 
     def __init__(self, spec: ec.RoundSpec, table, pubkey_hex: str, batch: int, rng_t,
                  max_events: int = 65536):
-        _validate_spec_for_native(spec)
-        if batch < 1:
-            raise ValueError("batch must be >= 1")
-        if max_events < batch:
-            raise ValueError(f"max_events ({max_events}) must be >= batch ({batch})")
+        _validate_spec_and_table(spec, table)
+        if type(batch) is not int or not (1 <= batch <= INT32_MAX):
+            raise ValueError(f"batch must be an int in [1, {INT32_MAX}]")
+        if type(max_events) is not int or not (batch <= max_events <= UINT32_MAX):
+            raise ValueError(f"max_events ({max_events}) must be in [batch={batch}, {UINT32_MAX}]")
+        if not callable(rng_t):
+            raise TypeError("rng_t must be callable")
 
+        self._lock = threading.Lock()
         self.spec = spec
         self.p = spec.curve.p
         self.pubkey = pubkey_hex
@@ -242,22 +282,28 @@ class NativeCpuWalker:
             max_len=ec.MAX_REPLAY_STEPS(spec),
         )
         self.table_arr = _build_table(spec, table)
-        self.walks = (WalkState * batch)()
-        self.events = (WalkEvent * max_events)()
+        self._walks = (WalkState * batch)()
+        self._events = (WalkEvent * max_events)()
         self.max_events = max_events
         self.checkpoints = {}
         self.steps_done = 0
         self.abandoned = 0
         for i in range(batch):
-            self._init_slot(i)
+            self._init_slot_unlocked(i)
 
-    def _init_slot(self, idx: int):
+    def __copy__(self):
+        raise TypeError("NativeCpuWalker cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("NativeCpuWalker cannot be copied")
+
+    def _init_slot_unlocked(self, idx: int):
         while True:
-            t = self.rng_t()
+            t = _validate_t(self.rng_t(), self.checkpoints)
             a, b, P = ec.derive_start(self.spec, self.pubkey, t)
             if P is not ec.INF:
                 self.checkpoints[t] = [[a, b, P[0], P[1]]]
-                w = self.walks[idx]
+                w = self._walks[idx]
                 w.x_m = U128.from_int(_to_mont(P[0], self.p))
                 w.y_m = U128.from_int(_to_mont(P[1], self.p))
                 w.x_norm = U128.from_int(P[0])
@@ -268,44 +314,77 @@ class NativeCpuWalker:
                 w.active = 1
                 return
 
+    def get_walk_state(self, idx: int) -> dict:
+        with self._lock:
+            if not (0 <= idx < self.batch):
+                raise IndexError(idx)
+            st = self._walks[idx]
+            return {
+                "x_norm": st.x_norm.to_int(),
+                "y_m": st.y_m.to_int(),
+                "a": st.a.to_int(),
+                "b": st.b.to_int(),
+                "t": int(st.t),
+                "steps": int(st.steps),
+                "active": int(st.active),
+            }
+
     def step(self, num_steps: int = 1, auto_replace: bool = True):
-        out_ev = ctypes.c_uint32(0)
-        did = self.lib.rhonet_cpu_run_batch(
-            ctypes.byref(self.params),
-            self.table_arr,
-            self.walks,
-            self.batch,
-            num_steps,
-            self.events,
-            self.max_events,
-            ctypes.byref(out_ev),
-        )
-        self.steps_done += int(did)
-        found = []
-        for k in range(out_ev.value):
-            ev = self.events[k]
-            t = int(ev.t)
-            a, b = ev.a.to_int(), ev.b.to_int()
-            x, y = ev.x.to_int(), ev.y.to_int()
-            if ev.kind == EVENT_CHECKPOINT:
-                self.checkpoints[t].append([a, b, x, y])
-            elif ev.kind == EVENT_DP:
-                self.checkpoints[t].append([a, b, x, y])
-                found.append({
-                    "x": x, "y": y, "a": a, "b": b, "t": t, "steps": int(ev.steps),
-                    "checkpoint_root": ec.checkpoint_root(self.checkpoints[t]),
-                })
-                if auto_replace:
-                    self._init_slot(int(ev.walk_idx))
-            elif ev.kind == EVENT_ABANDONED:
-                self.abandoned += 1
-                self.checkpoints.pop(t, None)
-                if auto_replace:
-                    self._init_slot(int(ev.walk_idx))
-        return found
+        if type(num_steps) is not int or num_steps < 0:
+            raise ValueError("num_steps must be a non-negative integer")
+        if num_steps == 0:
+            return []
+        with self._lock:
+            found = []
+            remaining = num_steps
+            while remaining > 0:
+                chunk = min(remaining, UINT32_MAX)
+                out_ev = ctypes.c_uint32(0)
+                out_iters = ctypes.c_uint32(0)
+                out_err = ctypes.c_int(0)
+                did = self.lib.rhonet_cpu_run_batch(
+                    ctypes.byref(self.params),
+                    self.table_arr,
+                    self._walks,
+                    self.batch,
+                    chunk,
+                    self._events,
+                    self.max_events,
+                    ctypes.byref(out_ev),
+                    ctypes.byref(out_iters),
+                    ctypes.byref(out_err),
+                )
+                if out_err.value != 0:
+                    raise RuntimeError(f"rhonet_cpu_run_batch failed with error {out_err.value}")
+                self.steps_done += int(did)
+                for k in range(out_ev.value):
+                    ev = self._events[k]
+                    t = int(ev.t)
+                    a, b = ev.a.to_int(), ev.b.to_int()
+                    x, y = ev.x.to_int(), ev.y.to_int()
+                    if ev.kind == EVENT_CHECKPOINT:
+                        self.checkpoints[t].append([a, b, x, y])
+                    elif ev.kind == EVENT_DP:
+                        self.checkpoints[t].append([a, b, x, y])
+                        found.append({
+                            "x": x, "y": y, "a": a, "b": b, "t": t, "steps": int(ev.steps),
+                            "checkpoint_root": ec.checkpoint_root(self.checkpoints[t]),
+                        })
+                        if auto_replace:
+                            self._init_slot_unlocked(int(ev.walk_idx))
+                    elif ev.kind == EVENT_ABANDONED:
+                        self.abandoned += 1
+                        self.checkpoints.pop(t, None)
+                        if auto_replace:
+                            self._init_slot_unlocked(int(ev.walk_idx))
+                if out_iters.value == 0:
+                    break
+                remaining -= out_iters.value
+            return found
 
     def open_segment(self, t: int, segment: int):
-        return ec.checkpoint_opening(self.checkpoints[t], segment)
+        with self._lock:
+            return ec.checkpoint_opening(self.checkpoints[t], segment)
 
 
 class NativeMetalWalker:
@@ -314,18 +393,26 @@ class NativeMetalWalker:
     def __init__(self, spec: ec.RoundSpec, table, pubkey_hex: str,
                  num_threads: int = 2048, batch_per_thread: int = 32,
                  rng_t=None, max_events: int = 262144, init_walks: bool = True):
-        _validate_spec_for_native(spec)
-        if num_threads < 1 or batch_per_thread < 1:
-            raise ValueError("num_threads and batch_per_thread must be >= 1")
-        if max_events < 1:
-            raise ValueError("max_events must be >= 1")
+        _validate_spec_and_table(spec, table)
+        if type(num_threads) is not int or not (1 <= num_threads <= UINT32_MAX):
+            raise ValueError(f"num_threads must be an int in [1, {UINT32_MAX}]")
+        if type(batch_per_thread) is not int or not (1 <= batch_per_thread <= INT32_MAX):
+            raise ValueError(f"batch_per_thread must be an int in [1, {INT32_MAX}]")
+        total_walks = num_threads * batch_per_thread
+        if total_walks > UINT32_MAX:
+            raise ValueError(f"num_threads * batch_per_thread ({total_walks}) exceeds {UINT32_MAX}")
+        if type(max_events) is not int or not (1 <= max_events <= UINT32_MAX):
+            raise ValueError(f"max_events must be an int in [1, {UINT32_MAX}]")
+        if init_walks and not callable(rng_t):
+            raise TypeError("rng_t must be callable when init_walks=True")
 
+        self._lock = threading.Lock()
         self.spec = spec
         self.p = spec.curve.p
         self.pubkey = pubkey_hex
         self.num_threads = num_threads
         self.batch_per_thread = batch_per_thread
-        self.total_walks = num_threads * batch_per_thread
+        self.total_walks = total_walks
         self.max_events = max_events
         self.rng_t = rng_t
         self.lib = load_metal_lib()
@@ -359,15 +446,25 @@ class NativeMetalWalker:
 
         walks_addr = self.lib.rhonet_metal_walks_ptr(self.ctx)
         events_addr = self.lib.rhonet_metal_events_ptr(self.ctx)
-        self.walks = (WalkState * self.total_walks).from_address(walks_addr)
-        self.events = (WalkEvent * max_events).from_address(events_addr)
+        self._walks = (WalkState * self.total_walks).from_address(walks_addr)
+        self._events = (WalkEvent * self.max_events).from_address(events_addr)
         self.device_name = self.lib.rhonet_metal_device_name(self.ctx).decode("utf-8")
         self.checkpoints = {}
         self.steps_done = 0
         self.abandoned = 0
         if init_walks:
-            for i in range(self.total_walks):
-                self._init_slot(i)
+            try:
+                for i in range(self.total_walks):
+                    self._init_slot_unlocked(i)
+            except Exception:
+                self._close_unlocked()
+                raise
+
+    def __copy__(self):
+        raise TypeError("NativeMetalWalker cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("NativeMetalWalker cannot be copied")
 
     def __enter__(self):
         return self
@@ -375,45 +472,82 @@ class NativeMetalWalker:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
-    def set_slot(self, idx: int, a: int, b: int, x: int, y: int, t: int):
-        if not self.ctx:
-            raise RuntimeError("NativeMetalWalker is closed")
-        self.checkpoints[t] = [[a, b, x, y]]
-        w = self.walks[idx]
-        w.x_m = U128.from_int(_to_mont(x, self.p))
-        w.y_m = U128.from_int(_to_mont(y, self.p))
-        w.x_norm = U128.from_int(x)
-        w.a = U128.from_int(a)
-        w.b = U128.from_int(b)
-        w.t = t
-        w.steps = 0
-        w.active = 1
+    def _set_slot_raw(self, idx: int, a: int, b: int, x: int, y: int, t: int,
+                      track_checkpoint: bool = False):
+        """Internal raw slot setter for benchmarks/tests (bypasses PRF derivation)."""
+        with self._lock:
+            if not self.ctx:
+                raise RuntimeError("NativeMetalWalker is closed")
+            if not (0 <= idx < self.total_walks):
+                raise IndexError(idx)
+            if track_checkpoint:
+                _validate_t(t, self.checkpoints)
+                self.checkpoints[t] = [[a, b, x, y]]
+            w = self._walks[idx]
+            w.x_m = U128.from_int(_to_mont(x, self.p))
+            w.y_m = U128.from_int(_to_mont(y, self.p))
+            w.x_norm = U128.from_int(x)
+            w.a = U128.from_int(a)
+            w.b = U128.from_int(b)
+            w.t = t
+            w.steps = 0
+            w.active = 1
 
-    def _init_slot(self, idx: int):
+    def _init_slot_unlocked(self, idx: int):
         while True:
-            t = self.rng_t()
+            t = _validate_t(self.rng_t(), self.checkpoints)
             a, b, P = ec.derive_start(self.spec, self.pubkey, t)
             if P is not ec.INF:
-                self.set_slot(idx, a, b, P[0], P[1], t)
+                self.checkpoints[t] = [[a, b, P[0], P[1]]]
+                w = self._walks[idx]
+                w.x_m = U128.from_int(_to_mont(P[0], self.p))
+                w.y_m = U128.from_int(_to_mont(P[1], self.p))
+                w.x_norm = U128.from_int(P[0])
+                w.a = U128.from_int(a)
+                w.b = U128.from_int(b)
+                w.t = t
+                w.steps = 0
+                w.active = 1
                 return
 
-    def _run_once(self, num_steps: int, auto_replace: bool):
+    def get_walk_state(self, idx: int) -> dict:
+        with self._lock:
+            if not self.ctx:
+                raise RuntimeError("NativeMetalWalker is closed")
+            if not (0 <= idx < self.total_walks):
+                raise IndexError(idx)
+            st = self._walks[idx]
+            return {
+                "x_norm": st.x_norm.to_int(),
+                "y_m": st.y_m.to_int(),
+                "a": st.a.to_int(),
+                "b": st.b.to_int(),
+                "t": int(st.t),
+                "steps": int(st.steps),
+                "active": int(st.active),
+            }
+
+    def _run_once_unlocked(self, num_steps: int, auto_replace: bool):
         out_ev = ctypes.c_uint32(0)
         out_err = ctypes.c_int(0)
         did = self.lib.rhonet_metal_run(
             self.ctx, num_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
         )
         if out_err.value == -1:
-            raise RuntimeError("Metal command buffer execution failed")
+            # GPU state is uncertain; invalidate context so no corrupted DP can be produced.
+            self._close_unlocked()
+            raise RuntimeError("Metal command buffer execution failed; walker invalidated")
         if out_err.value == -2 or out_ev.value > self.max_events:
+            ev_seen = out_ev.value
+            self._close_unlocked()
             raise RuntimeError(
-                f"Metal event buffer overflow ({out_ev.value} > {self.max_events}); "
-                "increase max_events or reduce num_steps per dispatch"
+                f"Metal event buffer overflow ({ev_seen} > {self.max_events}); "
+                "walker invalidated to prevent corrupted checkpoint chains"
             )
         self.steps_done += int(did)
         found = []
         for k in range(out_ev.value):
-            ev = self.events[k]
+            ev = self._events[k]
             t = int(ev.t)
             a, b = ev.a.to_int(), ev.b.to_int()
             x, y = ev.x.to_int(), ev.y.to_int()
@@ -426,48 +560,63 @@ class NativeMetalWalker:
                     "checkpoint_root": ec.checkpoint_root(self.checkpoints[t]),
                 })
                 if auto_replace:
-                    self._init_slot(int(ev.walk_idx))
+                    self._init_slot_unlocked(int(ev.walk_idx))
             elif ev.kind == EVENT_ABANDONED:
                 self.abandoned += 1
                 self.checkpoints.pop(t, None)
                 if auto_replace:
-                    self._init_slot(int(ev.walk_idx))
+                    self._init_slot_unlocked(int(ev.walk_idx))
         return found
 
     def step(self, num_steps: int = 1, auto_replace: bool = True):
-        if not self.ctx:
-            raise RuntimeError("NativeMetalWalker is closed")
-        if num_steps <= 0:
+        if type(num_steps) is not int or num_steps < 0:
+            raise ValueError("num_steps must be a non-negative integer")
+        if auto_replace and not callable(self.rng_t):
+            raise TypeError("rng_t must be callable when auto_replace=True")
+        if num_steps == 0:
             return []
+        with self._lock:
+            if not self.ctx:
+                raise RuntimeError("NativeMetalWalker is closed")
 
-        # Worst-case events per walk over k steps is floor(k / 2^v) + 2
-        # (at most ceil(k/2^v) checkpoints + 1 terminal DP/ABANDONED).
-        # If max_events >= 2 * total_walks, chunk num_steps so overflow is impossible.
-        cp_interval = 1 << self.spec.v
-        if self.max_events >= 2 * self.total_walks:
-            max_intervals = (self.max_events // self.total_walks) - 2
-            max_safe_steps = max(1, (max_intervals + 1) * cp_interval - 1) if max_intervals >= 0 else 1
-        else:
-            max_safe_steps = num_steps
+            # Worst-case events per walk over k steps is floor(k / 2^v) + 2
+            # (at most ceil(k/2^v) checkpoints + 1 terminal DP/ABANDONED).
+            cp_interval = 1 << self.spec.v
+            if self.max_events >= 2 * self.total_walks:
+                max_intervals = (self.max_events // self.total_walks) - 2
+                max_safe_steps = min(
+                    UINT32_MAX,
+                    max(1, (max_intervals + 1) * cp_interval - 1) if max_intervals >= 0 else 1,
+                )
+            else:
+                max_safe_steps = UINT32_MAX
 
-        found = []
-        remaining = num_steps
-        while remaining > 0:
-            chunk = min(remaining, max_safe_steps)
-            found.extend(self._run_once(chunk, auto_replace=auto_replace))
-            remaining -= chunk
-        return found
+            found = []
+            remaining = num_steps
+            while remaining > 0:
+                chunk = min(remaining, max_safe_steps)
+                found.extend(self._run_once_unlocked(chunk, auto_replace=auto_replace))
+                remaining -= chunk
+            return found
 
     def open_segment(self, t: int, segment: int):
-        return ec.checkpoint_opening(self.checkpoints[t], segment)
+        with self._lock:
+            return ec.checkpoint_opening(self.checkpoints[t], segment)
 
-    def close(self):
+    def _close_unlocked(self):
         if getattr(self, "ctx", None):
-            # Clear ctypes views into MTLBuffer memory before releasing the context.
-            self.walks = None
-            self.events = None
+            self._walks = None
+            self._events = None
             self.lib.rhonet_metal_destroy(self.ctx)
             self.ctx = None
+
+    def close(self):
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._close_unlocked()
+        else:
+            self._close_unlocked()
 
     def __del__(self):
         self.close()

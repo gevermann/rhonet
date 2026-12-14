@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <pthread.h>
 
 typedef unsigned __int128 u128;
@@ -158,13 +159,15 @@ static inline u128 mont_reduce(u128 a, u128 p, uint64_t n0inv) {
     return res >= p ? res - p : res;
 }
 
-/* Binary Extended GCD modular inverse: returns a^{-1} mod p (0 < a < p, p odd). */
+/* Binary Extended GCD modular inverse: returns a^{-1} mod p (0 < a < p, p odd),
+ * or 0 if a == 0, p is even/tiny, or gcd(a, p) != 1 (composite p). */
 static inline u128 mod_inv(u128 a, u128 p) {
-    if (a == 0) return 0;
+    if (a == 0 || p < 3 || (p & 1) == 0) return 0;
     u128 u = a, v = p;
     u128 x1 = 1, x2 = 0;
     u128 half_p_plus_1 = (p >> 1) + 1;
     while (u != 1 && v != 1) {
+        if (u == 0 || v == 0) return 0;
         while ((u & 1) == 0) {
             u >>= 1;
             if (x1 & 1) x1 = (x1 >> 1) + half_p_plus_1;
@@ -188,8 +191,10 @@ static inline u128 mod_inv(u128 a, u128 p) {
 
 /*
  * Run up to `num_steps` lock-step iterations across `batch` walks.
- * Returns total walk-steps executed across active walks.
- * Writes emitted events into `events` (up to `max_events`) and stores count in `*out_events`.
+ * Returns total walk-steps attempted across active walks (matching ec.BatchWalker).
+ * Writes emitted events into `events` (up to `max_events`), event count into `*out_events`,
+ * completed iterations into `*out_iters`, and status into `*out_err`:
+ *   0 = ok, -1 = invalid arguments, -2 = allocation failure, -3 = non-invertible modulus.
  */
 uint64_t rhonet_cpu_run_batch(
     const CurveParams *params,
@@ -199,8 +204,19 @@ uint64_t rhonet_cpu_run_batch(
     uint32_t num_steps,
     WalkEvent *events,
     uint32_t max_events,
-    uint32_t *out_events
+    uint32_t *out_events,
+    uint32_t *out_iters,
+    int *out_err
 ) {
+    if (out_events) *out_events = 0;
+    if (out_iters) *out_iters = 0;
+    if (out_err) *out_err = 0;
+    if (!params || !table || !walks || !events || !out_events ||
+        batch == 0 || batch > (uint32_t)INT32_MAX || max_events < batch) {
+        if (out_err) *out_err = -1;
+        return 0;
+    }
+
     const u128 p = load_u128(params->p);
     const u128 n = load_u128(params->n);
     const u128 r2 = load_u128(params->r2);
@@ -225,16 +241,17 @@ uint64_t rhonet_cpu_run_batch(
             free(pref);
             free(js);
         }
-        *out_events = 0;
+        if (out_err) *out_err = -2;
         return 0;
     }
 
     uint32_t ev_count = 0;
+    uint32_t iters_done = 0;
     uint64_t total_steps = 0;
 
     for (uint32_t s = 0; s < num_steps; s++) {
-        /* Reserve headroom so a single step can never overflow events */
-        if (ev_count + batch > max_events) {
+        /* Reserve headroom using subtraction so uint32 addition cannot wrap */
+        if (max_events - ev_count < batch) {
             break;
         }
 
@@ -270,6 +287,10 @@ uint64_t rhonet_cpu_run_batch(
          * acc = P * R mod p  =>  P = mont_reduce(acc)  =>  inv = P^{-1} * R mod p */
         u128 P_norm = mont_reduce(acc, p, n0inv);
         u128 P_inv = mod_inv(P_norm, p);
+        if (P_inv == 0) {
+            if (out_err) *out_err = -3;
+            break;
+        }
         u128 inv = mont_mul(P_inv, r2, p, n0inv);
 
         for (int i = (int)batch - 1; i >= 0; i--) {
@@ -293,6 +314,7 @@ uint64_t rhonet_cpu_run_batch(
 
             if (rx_m == x1_m) {
                 walks[i].active = 0;
+                total_steps++;
                 WalkEvent *ev = &events[ev_count++];
                 ev->walk_idx = (uint32_t)i;
                 ev->kind = EVENT_ABANDONED;
@@ -364,6 +386,7 @@ uint64_t rhonet_cpu_run_batch(
                 ev->y = store_u128(mont_reduce(y3_m, p, n0inv));
             }
         }
+        iters_done++;
     }
 
     if (batch > 512) {
@@ -372,6 +395,7 @@ uint64_t rhonet_cpu_run_batch(
         free(js);
     }
     *out_events = ev_count;
+    if (out_iters) *out_iters = iters_done;
     return total_steps;
 }
 
@@ -385,6 +409,8 @@ typedef struct {
     WalkEvent *events;
     uint32_t max_events;
     uint32_t out_events;
+    uint32_t out_iters;
+    int out_err;
     uint64_t steps_done;
 } ThreadArg;
 
@@ -392,7 +418,7 @@ static void *thread_fn(void *arg) {
     ThreadArg *a = (ThreadArg *)arg;
     a->steps_done = rhonet_cpu_run_batch(
         a->params, a->table, a->walks, a->batch, a->num_steps,
-        a->events, a->max_events, &a->out_events
+        a->events, a->max_events, &a->out_events, &a->out_iters, &a->out_err
     );
     return NULL;
 }

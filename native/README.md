@@ -32,9 +32,11 @@ make -C native
 
 Measured on Apple M6 (Exercise 97, 97-bit prime):
 
-| Backend | Throughput | Speedup vs. 1-core Python |
+| Backend | Throughput | Ratio vs. 1-core Python |
 |---|---|---|
-| Python `BatchWalker` (1 core, `B=64`) | 0.82 M steps/s | 1.0× |
-| C 2-limb Montgomery (1 core, `B=128`) | 32.17 M steps/s | 39.1× |
-| C 2-limb Montgomery (12 cores, `B=128/t`) | 206.28 M steps/s | 250.7× |
-| Metal GPU (`4096t × B=32`, raw kernel) | 624.17 M steps/s | 758.7× |
+| Python `BatchWalker` (1 core, `B=64`, end-to-end) | 0.84 M steps/s | 1.0× |
+| C 2-limb Montgomery (1 core, `B=128`, end-to-end) | 29.40 M steps/s | 34.9× |
+| C 2-limb Montgomery (12 cores, raw kernel) | 183.25 M steps/s | 217.5× (raw vs. 1c Py) |
+| Metal GPU (`4096t × B=32`, raw kernel, tiled starts) | 599.56 M steps/s | 711.6× (raw vs. 1c Py) |
+
+Note: the 12-core C and Metal GPU rows measure raw kernel stepping (without per-dispatch DP replacement or checkpoint hashing, which occur once per `2^20`–`2^29` steps on Exercise 97). During a bulk `step(k)` call (`k > 1`), any slot that finishes mid-call remains idle until the call returns and refills it.

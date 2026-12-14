@@ -314,6 +314,7 @@ kernel void rhonet_walk_kernel(
 
             if (u128_is_zero(d)) {
                 walks[idx].active = 0;
+                local_steps++;
                 uint slot = atomic_fetch_add_explicit(event_count, 1u, memory_order_relaxed);
                 if (slot < max_events) {
                     events[slot].walk_idx = idx;

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 typedef struct {
     uint32_t v[4];
@@ -81,6 +82,13 @@ typedef struct {
 
 void rhonet_metal_destroy(void *vctx);
 
+int rhonet_metal_has_device(void) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        return device != nil ? 1 : 0;
+    }
+}
+
 void *rhonet_metal_create(
     const char *shader_path,
     const MetalCurveParams *params,
@@ -89,8 +97,17 @@ void *rhonet_metal_create(
 ) {
     if (!shader_path || !params || !table || table_len == 0 ||
         params->num_threads == 0 || params->batch_per_thread == 0 ||
+        params->batch_per_thread > (uint32_t)INT32_MAX ||
         params->max_events == 0) {
         fprintf(stderr, "[rhonet_metal] invalid create parameters\n");
+        return NULL;
+    }
+    uint64_t total_walks_u64 = (uint64_t)params->num_threads * (uint64_t)params->batch_per_thread;
+    if (total_walks_u64 == 0 || total_walks_u64 > (uint64_t)UINT32_MAX ||
+        total_walks_u64 > SIZE_MAX / sizeof(WalkState) ||
+        (uint64_t)table_len > SIZE_MAX / sizeof(TableEntry) ||
+        (uint64_t)params->max_events > SIZE_MAX / sizeof(WalkEvent)) {
+        fprintf(stderr, "[rhonet_metal] allocation size overflow\n");
         return NULL;
     }
     @autoreleasepool {
