@@ -1,4 +1,4 @@
-CC ?= clang
+CC ?= cc
 UNAME := $(shell uname -s)
 ARCH := $(shell uname -m)
 

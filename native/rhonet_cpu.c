@@ -453,6 +453,8 @@ uint64_t rhonet_cpu_run_mt(
         args[t].events = events + (size_t)t * max_events_per_thread;
         args[t].max_events = max_events_per_thread;
         args[t].out_events = 0;
+        args[t].out_iters = 0;
+        args[t].out_err = 0;
         args[t].steps_done = 0;
         if (pthread_create(&threads[t], NULL, thread_fn, &args[t]) == 0) {
             created[t] = 1;
@@ -466,7 +468,9 @@ uint64_t rhonet_cpu_run_mt(
         if (created[t]) {
             pthread_join(threads[t], NULL);
         }
-        out_events_per_thread[t] = args[t].out_events;
+        if (out_events_per_thread) {
+            out_events_per_thread[t] = args[t].out_events;
+        }
         total += args[t].steps_done;
     }
     free(threads);

@@ -357,6 +357,7 @@ class NativeCpuWalker:
                 if out_err.value != 0:
                     raise RuntimeError(f"rhonet_cpu_run_batch failed with error {out_err.value}")
                 self.steps_done += int(did)
+                slots_to_refill = []
                 for k in range(out_ev.value):
                     ev = self._events[k]
                     t = int(ev.t)
@@ -371,12 +372,14 @@ class NativeCpuWalker:
                             "checkpoint_root": ec.checkpoint_root(self.checkpoints[t]),
                         })
                         if auto_replace:
-                            self._init_slot_unlocked(int(ev.walk_idx))
+                            slots_to_refill.append(int(ev.walk_idx))
                     elif ev.kind == EVENT_ABANDONED:
                         self.abandoned += 1
                         self.checkpoints.pop(t, None)
                         if auto_replace:
-                            self._init_slot_unlocked(int(ev.walk_idx))
+                            slots_to_refill.append(int(ev.walk_idx))
+                for slot_idx in slots_to_refill:
+                    self._init_slot_unlocked(slot_idx)
                 if out_iters.value == 0:
                     break
                 remaining -= out_iters.value
@@ -546,6 +549,7 @@ class NativeMetalWalker:
             )
         self.steps_done += int(did)
         found = []
+        slots_to_refill = []
         for k in range(out_ev.value):
             ev = self._events[k]
             t = int(ev.t)
@@ -560,12 +564,14 @@ class NativeMetalWalker:
                     "checkpoint_root": ec.checkpoint_root(self.checkpoints[t]),
                 })
                 if auto_replace:
-                    self._init_slot_unlocked(int(ev.walk_idx))
+                    slots_to_refill.append(int(ev.walk_idx))
             elif ev.kind == EVENT_ABANDONED:
                 self.abandoned += 1
                 self.checkpoints.pop(t, None)
                 if auto_replace:
-                    self._init_slot_unlocked(int(ev.walk_idx))
+                    slots_to_refill.append(int(ev.walk_idx))
+        for slot_idx in slots_to_refill:
+            self._init_slot_unlocked(slot_idx)
         return found
 
     def step(self, num_steps: int = 1, auto_replace: bool = True):
