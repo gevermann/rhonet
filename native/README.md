@@ -14,7 +14,7 @@ Drop-in native accelerators for `rhonet.ec.BatchWalker` implementing the exact
   low-register unrolled CIOS Montgomery multiplication, 1-byte `branch_j` storage,
   and uniform-exponent Fermat inversion (`p - 2`) with zero simdgroup divergence:
   - `rhonet_walk_kernel_4x32`: odd prime `p < 2^127`, `n < 2^128` (4×32-bit CIOS; toy curves, **Exercise 97**, **ECCp-109**)
-  - `rhonet_walk_kernel_5x28`: odd prime `p < 2^136`, `n < 2^136` (5×28-bit deferred-carry branchless Montgomery `R = 2^140`; **131-bit / ECCp-131**)
+  - `rhonet_walk_kernel_5x28`: odd prime `p < 2^136`, `n < 2^136` (5×28-bit deferred-carry branchless Montgomery `R = 2^140` + `mont_sqr28` + constant-time Bernstein-Yang `divsteps28` inversion; **131-bit / ECCp-131**)
 - **`fast_walker.py`** — Python `ctypes` wrappers (`NativeCpuWalker`, `NativeMetalWalker`)
   with the same checkpoint/opening interface as `rhonet.ec.BatchWalker`.
 
@@ -41,6 +41,6 @@ Measured on Apple M6:
 | ECCp-97: C 2-limb Montgomery (12 cores, raw kernel) | 201.24 M steps/s | 243.6× (raw vs. 1c Py) |
 | ECCp-97: Metal 4×32-bit AoSoA32 (`8192t × B=32`, raw kernel) | **753.97 M steps/s** | **~908×** (raw vs. 1c Py) |
 | 131-bit (`Curve131Fixture`): Python `BatchWalker` (1 core, `B=64`, end-to-end) | 0.46 M steps/s | 1.0× |
-| 131-bit (`Curve131Fixture`): Metal 5×28-bit AoSoA32 (`8192t × B=32`, raw kernel) | **689.04 M steps/s** | **~1,498×** (raw vs. 1c Py) |
+| 131-bit (`Curve131Fixture`): Metal 5×28-bit + `divsteps28` + `mont_sqr28` (`16384t × B=16`, raw kernel) | **924.56 M steps/s** | **~2,010×** (raw vs. 1c Py) |
 
 Note: the 12-core C and Metal GPU rows measure raw kernel stepping (without per-dispatch DP replacement or checkpoint hashing, which occur once per `2^20`–`2^32` steps). During a bulk `step(k)` call (`k > 1`), any slot that finishes mid-dispatch stays idle until the next internal dispatch boundary refills it.

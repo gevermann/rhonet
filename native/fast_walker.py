@@ -135,6 +135,7 @@ class MetalCurveParams(ctypes.Structure):
         ("n", U192),
         ("p_minus_2", U192),
         ("one_m", U192),
+        ("r3_m", U192),
         ("n0inv32", ctypes.c_uint32),
         ("p_bits", ctypes.c_uint32),
         ("w", ctypes.c_uint32),
@@ -557,12 +558,14 @@ class NativeMetalWalker:
         self.lib = load_metal_lib()
 
         one_m, _, _, n0inv32 = _mont_constants(self.p, self.r_bits)
+        r3_m = pow(1 << self.r_bits, 3, self.p)
         pm2 = self.p - 2
         self.params = MetalCurveParams(
             p=self._pack(self.p),
             n=self._pack(spec.curve.n),
             p_minus_2=U192.from_int(pm2),
             one_m=self._pack(one_m),
+            r3_m=self._pack(r3_m),
             n0inv32=n0inv32,
             p_bits=pm2.bit_length(),
             w=spec.w,

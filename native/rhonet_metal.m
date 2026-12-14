@@ -51,6 +51,7 @@ typedef struct {
     u192m n;
     u192m p_minus_2;
     u192m one_m;
+    u192m r3_m;
     uint32_t n0inv32;
     uint32_t p_bits;
     uint32_t w;

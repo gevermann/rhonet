@@ -266,7 +266,7 @@ def benchmark_eccp97(backends):
         P = spec131.curve.add(P, (rx, ry))
         a = (a + cj) % spec131.curve.n
         b = (b + dj) % spec131.curve.n
-    for (n_thr, b_thr, k_steps) in [(4096, 64, 256), (8192, 32, 256), (8192, 64, 256)]:
+    for (n_thr, b_thr, k_steps) in [(4096, 32, 256), (8192, 16, 256), (16384, 16, 256)]:
         with fw.NativeMetalWalker(spec131, tbl131, pk, num_threads=n_thr, batch_per_thread=b_thr,
                                   init_walks=False) as m_w:
             for idx in range(m_w.total_walks):
