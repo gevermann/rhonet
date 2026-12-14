@@ -2,15 +2,16 @@
  * RhoNet optimized Apple Silicon Metal GPU walker kernels (4-limb & 5-limb).
  *
  * Architecture:
- *   1. Limb-planar Structure-of-Arrays (SoA): each limb of x_m, y_m, a, b, pref
- *      is stored in its own contiguous uint32_t plane [limb * total_walks + idx],
- *      giving 100% coalesced 128-byte simdgroup cache-line loads/stores.
- *   2. Low-register unrolled CIOS Montgomery multiplication & 1-bit uniform
- *      Fermat inversion (p - 2) for maximum SIMD occupancy and zero divergence.
+ *   1. 32-lane AoSoA limb-tiled memory layout: each 32-lane tile stores limbs
+ *      at base + l*32 (base = (idx & ~31)*L + (idx & 31)), giving 100% coalesced
+ *      128-byte cache-line loads with all limbs adjacent in the same 4 KB page.
+ *   2. Low-register unrolled CIOS Montgomery (4x32-bit) and deferred-carry
+ *      branchless Montgomery (5x28-bit, R = 2^140) with uniform-exponent Fermat
+ *      inversion (p - 2) for full occupancy and zero simdgroup divergence.
  *   3. Compact 1-byte branch_j storage (eliminates storing 16-20B x_norm in DRAM).
  *   4. Dual-width specialization:
- *        - rhonet_walk_kernel_4limb: p < 2^127, n < 2^128 (toy, ECCp-97, ECCp-109)
- *        - rhonet_walk_kernel_5limb: p < 2^159, n < 2^160 (ECCp-131)
+ *        - rhonet_walk_kernel_4x32: p < 2^127, n < 2^128 (toy, ECCp-97, ECCp-109)
+ *        - rhonet_walk_kernel_5x28: p < 2^136, n < 2^136 (ECCp-131)
  *
  * Bit-identical to rhonet/ec.py (rhonet-v1).
  */
@@ -42,7 +43,7 @@ struct MetalCurveParams {
     uint num_steps;
     uint max_events;
     uint limbs;
-    uint _pad;
+    uint limb_bits;  /* 32 for 4x32, 28 for 5x28 */
 };
 
 struct WalkEvent {
@@ -212,7 +213,7 @@ inline bool is_dp4(u128m x_norm, ulong dp_mask) {
     return (lo & dp_mask) == 0;
 }
 
-kernel void rhonet_walk_kernel_4limb(
+kernel void rhonet_walk_kernel_4x32(
     constant MetalCurveParams &params      [[buffer(0)]],
     constant TableEntry4 *table            [[buffer(1)]],
     device uint *x_m_buf                   [[buffer(2)]],
@@ -298,7 +299,7 @@ kernel void rhonet_walk_kernel_4limb(
             if (u128_is_zero(d)) {
                 active_buf[idx] = 0;
                 local_steps++;
-                uint slot = atomic_fetch_add_explicit(event_count, 1u, memory_order_relaxed);
+                uint slot = atomic_fetch_add_explicit(&event_count[0], 1u, memory_order_relaxed);
                 if (slot < max_events) {
                     events[slot].walk_idx = idx;
                     events[slot].kind = EVENT_ABANDONED;
@@ -308,6 +309,8 @@ kernel void rhonet_walk_kernel_4limb(
                     events[slot].b = u128_to_u192(load4(b_buf, idx));
                     events[slot].x = u128_to_u192(mont_reduce4(x1_m, p, n0inv32));
                     events[slot].y = u128_to_u192(mont_reduce4(load4(y_m_buf, idx), p, n0inv32));
+                } else {
+                    atomic_store_explicit(&event_count[1], 1u, memory_order_relaxed);
                 }
                 continue;
             }
@@ -342,7 +345,7 @@ kernel void rhonet_walk_kernel_4limb(
                 if (kind != EVENT_CHECKPOINT) {
                     active_buf[idx] = 0;
                 }
-                uint slot = atomic_fetch_add_explicit(event_count, 1u, memory_order_relaxed);
+                uint slot = atomic_fetch_add_explicit(&event_count[0], 1u, memory_order_relaxed);
                 if (slot < max_events) {
                     events[slot].walk_idx = idx;
                     events[slot].kind = kind;
@@ -352,6 +355,8 @@ kernel void rhonet_walk_kernel_4limb(
                     events[slot].b = u128_to_u192(b_new);
                     events[slot].x = u128_to_u192(x3_norm);
                     events[slot].y = u128_to_u192(mont_reduce4(y3_m, p, n0inv32));
+                } else {
+                    atomic_store_explicit(&event_count[1], 1u, memory_order_relaxed);
                 }
             }
         }
@@ -569,7 +574,7 @@ inline bool is_dp28(u140m x_norm, ulong dp_mask) {
     return (lo64 & dp_mask) == 0;
 }
 
-kernel void rhonet_walk_kernel_5limb(
+kernel void rhonet_walk_kernel_5x28(
     constant MetalCurveParams &params      [[buffer(0)]],
     constant TableEntry5 *table            [[buffer(1)]],
     device uint *x_m_buf                   [[buffer(2)]],
@@ -657,7 +662,7 @@ kernel void rhonet_walk_kernel_5limb(
             if (is_degen) {
                 active_buf[idx] = 0;
                 local_steps++;
-                uint slot = atomic_fetch_add_explicit(event_count, 1u, memory_order_relaxed);
+                uint slot = atomic_fetch_add_explicit(&event_count[0], 1u, memory_order_relaxed);
                 if (slot < max_events) {
                     events[slot].walk_idx = idx;
                     events[slot].kind = EVENT_ABANDONED;
@@ -667,6 +672,8 @@ kernel void rhonet_walk_kernel_5limb(
                     events[slot].b = u140_to_u192_packed(load5(b_buf, idx));
                     events[slot].x = u140_to_u192_packed(mont_reduce28(x1_m, p, n0inv28));
                     events[slot].y = u140_to_u192_packed(mont_reduce28(load5(y_m_buf, idx), p, n0inv28));
+                } else {
+                    atomic_store_explicit(&event_count[1], 1u, memory_order_relaxed);
                 }
                 continue;
             }
@@ -710,7 +717,7 @@ kernel void rhonet_walk_kernel_5limb(
                 if (kind != EVENT_CHECKPOINT) {
                     active_buf[idx] = 0;
                 }
-                uint slot = atomic_fetch_add_explicit(event_count, 1u, memory_order_relaxed);
+                uint slot = atomic_fetch_add_explicit(&event_count[0], 1u, memory_order_relaxed);
                 if (slot < max_events) {
                     events[slot].walk_idx = idx;
                     events[slot].kind = kind;
@@ -720,6 +727,8 @@ kernel void rhonet_walk_kernel_5limb(
                     events[slot].b = u140_to_u192_packed(b_new);
                     events[slot].x = u140_to_u192_packed(x3_norm);
                     events[slot].y = u140_to_u192_packed(mont_reduce28(y3_m, p, n0inv28));
+                } else {
+                    atomic_store_explicit(&event_count[1], 1u, memory_order_relaxed);
                 }
             }
         }

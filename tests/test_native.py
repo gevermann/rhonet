@@ -105,7 +105,7 @@ class NativeWalkerTests(unittest.TestCase):
         spec = ec.RoundSpec.load(str(ROOT / "rounds/eccp97.json"))
         table = ec.walk_table(spec)
         pk = "11" * 32
-        B, STEPS = 32, 300
+        B, STEPS = 33, 200
         R_inv = pow(1 << 128, -1, spec.curve.p)
 
         py_w = ec.BatchWalker(spec, table, pk, batch=B, rng_t=itertools.count(0).__next__)
@@ -116,7 +116,8 @@ class NativeWalkerTests(unittest.TestCase):
             if backend == "c":
                 w = fw.NativeCpuWalker(spec, table, pk, batch=B, rng_t=itertools.count(0).__next__)
             else:
-                w = fw.NativeMetalWalker(spec, table, pk, num_threads=4, batch_per_thread=8,
+                # 11 threads x 3 walks = 33 crosses from AoSoA tile 0 into tile 1
+                w = fw.NativeMetalWalker(spec, table, pk, num_threads=11, batch_per_thread=3,
                                          rng_t=itertools.count(0).__next__)
             try:
                 w.step(STEPS)
@@ -152,11 +153,12 @@ class NativeWalkerTests(unittest.TestCase):
         )
         table = ec.walk_table(spec131)
         pk = "22" * 32
-        B, STEPS = 32, 300
+        B, STEPS = 33, 200
         py_w = ec.BatchWalker(spec131, table, pk, batch=B, rng_t=itertools.count(0).__next__)
         for _ in range(STEPS):
             py_w.step()
-        with fw.NativeMetalWalker(spec131, table, pk, num_threads=4, batch_per_thread=8,
+        # 11 threads x 3 walks = 33 crosses from AoSoA tile 0 into tile 1
+        with fw.NativeMetalWalker(spec131, table, pk, num_threads=11, batch_per_thread=3,
                                   rng_t=itertools.count(0).__next__) as w:
             self.assertEqual(w.limbs, 5)
             w.step(STEPS)
@@ -277,6 +279,19 @@ class NativeWalkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fw.NativeCpuWalker(bad_spec, [(1, 1, 1, 1), (2, 2, 1, 1)], pk, batch=1,
                                rng_t=itertools.count(0).__next__)
+
+        # Out-of-range table coefficient rejected
+        bad_table = list(table)
+        rx0, ry0, cj0, dj0 = bad_table[0]
+        bad_table[0] = (rx0, ry0, cj0 + spec.curve.n, dj0)
+        with self.assertRaises(ValueError):
+            fw.NativeCpuWalker(spec, bad_table, pk, batch=1, rng_t=itertools.count(0).__next__)
+
+        # Oversized AoSoA word count (limbs * padded_walks > UINT32_MAX) rejected
+        if self.has_metal:
+            with self.assertRaises(ValueError):
+                fw.NativeMetalWalker(spec, table, pk, num_threads=1 << 25, batch_per_thread=33,
+                                     rng_t=itertools.count(0).__next__)
 
         if self.has_metal:
             # Missing rng_t with init_walks=True rejected before creating context

@@ -1,9 +1,9 @@
 /*
  * Objective-C Metal host wrapper for RhoNet optimized Apple Silicon GPU walkers.
  *
- * Uses Structure-of-Arrays (SoA) unified-memory buffers (MTLResourceStorageModeShared)
- * and dispatches either rhonet_walk_kernel_4limb (p < 2^127) or
- * rhonet_walk_kernel_5limb (p < 2^159, including ECCp-131).
+ * Uses 32-lane AoSoA limb-tiled unified-memory buffers (MTLResourceStorageModeShared)
+ * and dispatches either rhonet_walk_kernel_4x32 (p < 2^127) or
+ * rhonet_walk_kernel_5x28 (p < 2^136, including ECCp-131).
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -63,7 +63,7 @@ typedef struct {
     uint32_t num_steps;
     uint32_t max_events;
     uint32_t limbs;
-    uint32_t _pad;
+    uint32_t limb_bits;
 } MetalCurveParams;
 
 typedef struct {
@@ -98,6 +98,7 @@ typedef struct {
     id<MTLBuffer> steps_hi_buf;
     MetalCurveParams params;
     size_t total_walks;
+    uint32_t table_len;
     char device_name[128];
 } MetalContext;
 
@@ -116,8 +117,11 @@ void *rhonet_metal_create(
     const TableEntryWire *table,
     uint32_t table_len
 ) {
-    if (!shader_path || !params || !table || table_len == 0 ||
-        (params->limbs != 4 && params->limbs != 5) ||
+    if (!shader_path || !params || !table ||
+        table_len < 2 || table_len > 256 || (table_len & (table_len - 1)) != 0 ||
+        params->r_mask != table_len - 1 ||
+        !((params->limbs == 4 && params->limb_bits == 32 && params->p_bits >= 1 && params->p_bits <= 127) ||
+          (params->limbs == 5 && params->limb_bits == 28 && params->p_bits >= 1 && params->p_bits <= 136)) ||
         params->num_threads == 0 || params->batch_per_thread == 0 ||
         params->batch_per_thread > (uint32_t)INT32_MAX ||
         params->max_events == 0) {
@@ -128,7 +132,8 @@ void *rhonet_metal_create(
     uint64_t padded_walks_u64 = (total_walks_u64 + 31ULL) & ~31ULL;
     size_t elem_size = params->limbs == 4 ? sizeof(u128m) : sizeof(u160m);
     size_t table_entry_size = params->limbs == 4 ? sizeof(TableEntry4) : sizeof(TableEntry5);
-    if (total_walks_u64 == 0 || padded_walks_u64 > (uint64_t)UINT32_MAX ||
+    /* Ensure 32-bit AoSoA word offsets (limbs * padded_walks) never wrap in the shader */
+    if (total_walks_u64 == 0 || padded_walks_u64 > (uint64_t)UINT32_MAX / (uint64_t)params->limbs ||
         padded_walks_u64 > SIZE_MAX / elem_size ||
         total_walks_u64 > SIZE_MAX / sizeof(uint64_t) ||
         (uint64_t)table_len > SIZE_MAX / table_entry_size ||
@@ -163,8 +168,8 @@ void *rhonet_metal_create(
             return NULL;
         }
 
-        NSString *fn_name = params->limbs == 4 ? @"rhonet_walk_kernel_4limb"
-                                               : @"rhonet_walk_kernel_5limb";
+        NSString *fn_name = params->limbs == 4 ? @"rhonet_walk_kernel_4x32"
+                                               : @"rhonet_walk_kernel_5x28";
         id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
         if (!fn) {
             fprintf(stderr, "[rhonet_metal] kernel function not found\n");
@@ -199,6 +204,7 @@ void *rhonet_metal_create(
         ctx->pipeline = pipeline;
         ctx->params = *params;
         ctx->total_walks = total_walks;
+        ctx->table_len = table_len;
         strncpy(ctx->device_name, [[device name] UTF8String], sizeof(ctx->device_name) - 1);
 
         ctx->params_buf = [device newBufferWithBytes:params
@@ -218,7 +224,7 @@ void *rhonet_metal_create(
                                             options:MTLResourceStorageModePrivate];
         ctx->events_buf = [device newBufferWithLength:(size_t)params->max_events * sizeof(WalkEvent)
                                               options:shared];
-        ctx->ev_count_buf = [device newBufferWithLength:sizeof(uint32_t) options:shared];
+        ctx->ev_count_buf = [device newBufferWithLength:2 * sizeof(uint32_t) options:shared];
         ctx->steps_lo_buf = [device newBufferWithLength:sizeof(uint32_t) options:shared];
         ctx->steps_hi_buf = [device newBufferWithLength:sizeof(uint32_t) options:shared];
 
@@ -270,7 +276,7 @@ int rhonet_metal_set_slot(
 ) {
     if (!vctx || !x_m || !y_m || !a || !b) return -1;
     MetalContext *ctx = (MetalContext *)vctx;
-    if ((size_t)idx >= ctx->total_walks) return -1;
+    if ((size_t)idx >= ctx->total_walks || (uint32_t)branch_j >= ctx->table_len) return -1;
 
     uint32_t limbs = ctx->params.limbs;
     size_t base = ((size_t)idx & ~(size_t)31u) * (size_t)limbs + ((size_t)idx & 31u);
@@ -360,7 +366,9 @@ uint64_t rhonet_metal_run(void *vctx, uint32_t num_steps, uint32_t *out_events, 
         MetalCurveParams *p = (MetalCurveParams *)[ctx->params_buf contents];
         p->num_steps = num_steps;
 
-        *(uint32_t *)[ctx->ev_count_buf contents] = 0;
+        uint32_t *ev_meta = (uint32_t *)[ctx->ev_count_buf contents];
+        ev_meta[0] = 0;
+        ev_meta[1] = 0;
         *(uint32_t *)[ctx->steps_lo_buf contents] = 0;
         *(uint32_t *)[ctx->steps_hi_buf contents] = 0;
 
@@ -412,11 +420,12 @@ uint64_t rhonet_metal_run(void *vctx, uint32_t num_steps, uint32_t *out_events, 
             return 0;
         }
 
-        uint32_t ev = *(uint32_t *)[ctx->ev_count_buf contents];
+        uint32_t ev = ev_meta[0];
+        uint32_t overflow = ev_meta[1];
         if (out_events) *out_events = ev;
-        if (ev > ctx->params.max_events) {
-            fprintf(stderr, "[rhonet_metal] event buffer overflow: %u > %u\n",
-                    ev, ctx->params.max_events);
+        if (overflow != 0 || ev > ctx->params.max_events) {
+            fprintf(stderr, "[rhonet_metal] event buffer overflow: count=%u max=%u sticky=%u\n",
+                    ev, ctx->params.max_events, overflow);
             if (out_err) *out_err = -2;
         }
 

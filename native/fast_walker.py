@@ -38,25 +38,6 @@ class U128(ctypes.Structure):
     def from_int(cls, val: int) -> "U128":
         return cls(val & 0xFFFFFFFFFFFFFFFF, (val >> 64) & 0xFFFFFFFFFFFFFFFF)
 
-    @classmethod
-    def from_int_28(cls, val: int) -> "U192":
-        """Pack a non-negative integer (< 2^140) into 5 x 28-bit limbs."""
-        m = 0x0FFFFFFF
-        return cls((
-            val & m,
-            (val >> 28) & m,
-            (val >> 56) & m,
-            (val >> 84) & m,
-            (val >> 112) & m,
-            0,
-        ))
-
-    def to_int_28(self) -> int:
-        out = 0
-        for i in range(4, -1, -1):
-            out = (out << 28) | int(self.v[i])
-        return out
-
     def to_int(self) -> int:
         return (int(self.hi) << 64) | int(self.lo)
 
@@ -166,7 +147,7 @@ class MetalCurveParams(ctypes.Structure):
         ("num_steps", ctypes.c_uint32),
         ("max_events", ctypes.c_uint32),
         ("limbs", ctypes.c_uint32),
-        ("_pad", ctypes.c_uint32),
+        ("limb_bits", ctypes.c_uint32),
     ]
 
 
@@ -217,6 +198,10 @@ def _validate_spec_and_table(spec: ec.RoundSpec, table, *, max_p_bits: int = 127
         raise ValueError("native kernel requires MAX_REPLAY_STEPS(spec) < 2^64")
     if len(table) != spec.r:
         raise ValueError(f"walk table length ({len(table)}) must equal spec.r ({spec.r})")
+    for idx, entry in enumerate(table):
+        rx, ry, cj, dj = entry
+        if not (0 <= rx < p and 0 <= ry < p and 0 <= cj < n and 0 <= dj < n):
+            raise ValueError(f"walk table entry {idx} has out-of-range coordinates or coefficients")
 
 
 def _validate_t(t, checkpoints: dict) -> int:
@@ -511,8 +496,8 @@ class NativeCpuWalker:
 
 
 class NativeMetalWalker:
-    """Apple Silicon Metal GPU walker backed by optimized SoA 4-limb (<=127-bit)
-    and 5-limb (<=159-bit, ECCp-131) Montgomery MSL kernels."""
+    """Apple Silicon Metal GPU walker backed by 32-lane AoSoA 4x32-bit (<=127-bit)
+    and 5x28-bit deferred-carry (<=135-bit, ECCp-131) Montgomery MSL kernels."""
 
     def __init__(self, spec: ec.RoundSpec, table, pubkey_hex: str,
                  num_threads: int = 2048, batch_per_thread: int = 32,
@@ -520,10 +505,12 @@ class NativeMetalWalker:
         # Auto-select 4x32-bit (<=127-bit) or 5x28-bit deferred-carry (<=135-bit, ECCp-131) kernel.
         if spec.curve.p < (1 << 127) and spec.curve.n < (1 << 128):
             limbs = 4
+            limb_bits = 32
             r_bits = 128
             _validate_spec_and_table(spec, table, max_p_bits=127, max_n_bits=128, max_r=256)
         else:
             limbs = 5
+            limb_bits = 28
             r_bits = 140
             _validate_spec_and_table(spec, table, max_p_bits=136, max_n_bits=136, max_r=256)
 
@@ -532,8 +519,11 @@ class NativeMetalWalker:
         if type(batch_per_thread) is not int or not (1 <= batch_per_thread <= INT32_MAX):
             raise ValueError(f"batch_per_thread must be an int in [1, {INT32_MAX}]")
         total_walks = num_threads * batch_per_thread
-        if total_walks > UINT32_MAX:
-            raise ValueError(f"num_threads * batch_per_thread ({total_walks}) exceeds {UINT32_MAX}")
+        padded_walks = (total_walks + 31) & ~31
+        if padded_walks * limbs > UINT32_MAX:
+            raise ValueError(
+                f"AoSoA word count ({limbs} * {padded_walks}) exceeds 32-bit shader offset limit ({UINT32_MAX})"
+            )
         if type(max_events) is not int or not (1 <= max_events <= UINT32_MAX):
             raise ValueError(f"max_events must be an int in [1, {UINT32_MAX}]")
         if init_walks and not callable(rng_t):
@@ -574,7 +564,7 @@ class NativeMetalWalker:
             num_steps=1,
             max_events=max_events,
             limbs=limbs,
-            _pad=0,
+            limb_bits=limb_bits,
         )
         self.table_arr = _build_metal_table(spec, table, self.r_bits, limbs)
         shader_path = str(NATIVE_DIR / "rhonet_metal.metal").encode("utf-8")
@@ -639,6 +629,10 @@ class NativeMetalWalker:
 
     def _set_active_raw(self, idx: int, active: int):
         """Internal helper for trace-continuation tests."""
+        if type(idx) is not int or not (0 <= idx < self.total_walks):
+            raise IndexError(idx)
+        if active not in (0, 1):
+            raise ValueError("active must be 0 or 1")
         with self._lock:
             if not self.ctx:
                 raise RuntimeError("NativeMetalWalker is closed")
@@ -651,11 +645,12 @@ class NativeMetalWalker:
                 ctypes.byref(t), ctypes.byref(steps), ctypes.byref(act), ctypes.byref(bj)
             ) != 0:
                 raise RuntimeError(f"rhonet_metal_get_slot failed for idx={idx}")
-            self.lib.rhonet_metal_set_slot(
+            if self.lib.rhonet_metal_set_slot(
                 self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
                 ctypes.byref(ua), ctypes.byref(ub),
                 t.value, steps.value, active, bj.value
-            )
+            ) != 0:
+                raise RuntimeError(f"rhonet_metal_set_slot failed for idx={idx}")
 
     def _init_slot_unlocked(self, idx: int):
         while True:
@@ -760,7 +755,7 @@ class NativeMetalWalker:
                     max(1, (max_intervals + 1) * cp_interval - 1) if max_intervals >= 0 else 1,
                 )
             else:
-                max_safe_steps = UINT32_MAX
+                max_safe_steps = 1
 
             found = []
             remaining = num_steps

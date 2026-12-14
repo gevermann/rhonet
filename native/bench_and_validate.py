@@ -234,8 +234,8 @@ def benchmark_eccp97(backends):
             m_rate = m_steps / dt
             print(f"  Metal GPU raw ({m_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s  ({m_rate / py_rate:6.1f}x raw vs 1c Py)")
 
-    # 5. ECCp-131 (5-limb Metal) benchmark
-    print("\n=== 4. Benchmarking on ECCp-131 (131-bit prime, 5-limb Metal) ===")
+    # 5. 131-bit Curve131Fixture (5x28-bit Metal) benchmark vs Python reference
+    print("\n=== 4. Benchmarking on 131-bit prime (Curve131Fixture, 5x28-bit Metal) ===")
     c131 = ec.Curve(
         p=1775747355316798319037564644570581702369, a=0, b=22,
         n=1775747355316798319049390984854222591521,
@@ -243,7 +243,7 @@ def benchmark_eccp97(backends):
         gy=791016259533951101858150920176513332456,
     )
     spec131 = ec.RoundSpec(
-        round_id="eccp131-bench", curve=c131,
+        round_id="curve131-bench", curve=c131,
         qx=557043987402953225629657222152526351658,
         qy=1724629916988297244115143559701219897914,
         bits=131, w=32, r=32, ticket_d=33, credit_unit_log2=32,
@@ -251,6 +251,13 @@ def benchmark_eccp97(backends):
         prize_pool_usdc=20000.0, max_walk_len_log2=35, v=20,
     )
     tbl131 = ec.walk_table(spec131)
+    py131 = ec.BatchWalker(spec131, tbl131, pk, batch=64, rng_t=itertools.count(0).__next__)
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < 1.5:
+        py131.step()
+    dt = time.perf_counter() - t0
+    py131_rate = py131.steps_done / dt
+    print(f"  Python reference 131-bit (1 core, B=64):  {py131_rate / 1e6:8.2f} M steps/s  (1.0x)")
     a0, b0, P0 = ec.derive_start(spec131, pk, 0)
     pts131, P, a, b = [], P0, a0, b0
     for i in range(1024):
@@ -278,7 +285,7 @@ def benchmark_eccp97(backends):
                 _check(out_err.value == 0, f"Metal 131 run error: {out_err.value}")
             dt = time.perf_counter() - t0
             m_rate = m_steps / dt
-            print(f"  Metal GPU 5-limb raw ({m_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s")
+            print(f"  Metal GPU 5x28 raw ({m_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s  ({m_rate / py131_rate:6.1f}x raw vs 1c Py)")
 
 
 if __name__ == "__main__":
