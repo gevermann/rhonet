@@ -1,5 +1,6 @@
-"""Validate and benchmark RhoNet's native C and Apple Silicon Metal walker
-kernels against spec/vectors.json and rounds/eccp97.json (Exercise 97).
+"""Validate and benchmark RhoNet's native C, Apple Silicon Metal, and NVIDIA CUDA
+walker kernels against spec/vectors.json, rounds/eccp97.json (Exercise 97),
+and 131-bit Curve131Fixture.
 """
 from __future__ import annotations
 
@@ -42,9 +43,12 @@ def validate_vectors(backends):
         t_trace = trace["t"]
         if backend == "c":
             w = fw.NativeCpuWalker(spec, table, pk, batch=1, rng_t=iter([t_trace]).__next__)
-        else:
+        elif backend == "metal":
             w = fw.NativeMetalWalker(spec, table, pk, num_threads=1, batch_per_thread=1,
                                      rng_t=iter([t_trace]).__next__)
+        else:
+            w = fw.NativeCudaWalker(spec, table, pk, num_threads=1, batch_per_thread=1,
+                                    rng_t=iter([t_trace]).__next__)
         try:
             for step_idx in range(trace["steps"]):
                 if backend == "c":
@@ -53,7 +57,7 @@ def validate_vectors(backends):
                     w._set_active_raw(0, 1)
                 w.step(1, auto_replace=False)
                 st = w.get_walk_state(0)
-                got_y = st["y_norm"] if backend == "metal" else (st["y_m"] * R_inv) % spec.curve.p
+                got_y = st["y_norm"] if backend != "c" else (st["y_m"] * R_inv) % spec.curve.p
                 exp = trace["states"][step_idx + 1]
                 _check(
                     [st["a"], st["b"], st["x_norm"], got_y] == exp,
@@ -61,7 +65,7 @@ def validate_vectors(backends):
                     f"got {[st['a'], st['b'], st['x_norm'], got_y]}, expected {exp}",
                 )
         finally:
-            if backend == "metal":
+            if backend != "c":
                 w.close()
 
         # B. Complete 240-step walk -> DP + 61 checkpoints + Merkle root
@@ -69,9 +73,12 @@ def validate_vectors(backends):
         t_gen = itertools.chain([t_dp], itertools.count(t_dp + 1000))
         if backend == "c":
             w = fw.NativeCpuWalker(spec, table, pk, batch=1, rng_t=t_gen.__next__)
-        else:
+        elif backend == "metal":
             w = fw.NativeMetalWalker(spec, table, pk, num_threads=1, batch_per_thread=1,
                                      rng_t=t_gen.__next__)
+        else:
+            w = fw.NativeCudaWalker(spec, table, pk, num_threads=1, batch_per_thread=1,
+                                    rng_t=t_gen.__next__)
         try:
             found = w.step(expected_dp["steps"])
             _check(len(found) == 1, f"{backend}: expected 1 DP, got {len(found)}")
@@ -87,7 +94,7 @@ def validate_vectors(backends):
                 _check(ok and work == case["replayed_steps"], f"{backend}: opening failed")
                 _check(opening == case["opening"], f"{backend}: opening bytes differ")
         finally:
-            if backend == "metal":
+            if backend != "c":
                 w.close()
         print(f"  PASS [{backend.upper()}] spec/vectors.json (32-step trace, 240-step DP, 61 checkpoints, Merkle root, openings)")
 
@@ -109,22 +116,26 @@ def validate_eccp97(backends):
         if backend == "c":
             w = fw.NativeCpuWalker(spec, table, pk, batch=B, rng_t=itertools.count(0).__next__)
             label = "C"
-        else:
+        elif backend == "metal":
             w = fw.NativeMetalWalker(spec, table, pk, num_threads=8, batch_per_thread=8,
                                      rng_t=itertools.count(0).__next__)
             label = f"METAL ({w.device_name})"
+        else:
+            w = fw.NativeCudaWalker(spec, table, pk, num_threads=8, batch_per_thread=8,
+                                    rng_t=itertools.count(0).__next__)
+            label = f"CUDA ({w.device_name})"
         try:
             w.step(STEPS)
             for i in range(B):
                 px, py, pa, pb, pt, psteps = py_w.walks[i]
                 st = w.get_walk_state(i)
-                gy = st["y_norm"] if backend == "metal" else (st["y_m"] * R_inv) % spec.curve.p
+                gy = st["y_norm"] if backend != "c" else (st["y_m"] * R_inv) % spec.curve.p
                 _check(
                     (st["x_norm"], gy, st["a"], st["b"], st["t"], st["steps"]) == (px, py, pa, pb, pt, psteps),
                     f"{label} mismatch on Exercise 97 walk {i}",
                 )
         finally:
-            if backend == "metal":
+            if backend != "c":
                 w.close()
         print(f"  PASS [{label}] 64 walks x {STEPS} steps ({B * STEPS:,} ECCp-97 steps) 100% bit-identical to Python reference")
 
@@ -196,9 +207,10 @@ def benchmark_eccp97(backends):
     cmt_rate = mt_steps / dt
     print(f"  C 2-limb Montgomery ({nthreads} cores, raw):      {cmt_rate / 1e6:8.2f} M steps/s  ({cmt_rate / py_rate:6.1f}x vs 1c Py)")
 
-    # 4. Metal GPU sweep (raw kernel, tiled starts, auto_replace=False)
-    if "metal" not in backends:
-        print("  Metal GPU: skipped (no Metal device available)")
+    # 4. GPU sweep (Metal and/or CUDA, raw kernel, tiled starts, auto_replace=False)
+    gpu_backends = [b for b in backends if b in ("metal", "cuda")]
+    if not gpu_backends:
+        print("  GPU: skipped (no Metal or CUDA device available)")
         return
 
     pts = []
@@ -211,31 +223,36 @@ def benchmark_eccp97(backends):
         a = (a + cj) % n
         b = (b + dj) % n
 
-    lib_metal = fw.load_metal_lib()
-    for (n_thr, b_thr, k_steps) in [(4096, 32, 256), (4096, 64, 256), (8192, 32, 256), (8192, 64, 256)]:
-        with fw.NativeMetalWalker(spec, table, pk, num_threads=n_thr, batch_per_thread=b_thr,
-                                  init_walks=False) as m_w:
-            for idx in range(m_w.total_walks):
-                px, py, pa, pb = pts[idx & 1023]
-                m_w._set_slot_raw(idx, pa, pb, px, py, idx, track_checkpoint=False)
+    for gpu in gpu_backends:
+        walker_cls = fw.NativeMetalWalker if gpu == "metal" else fw.NativeCudaWalker
+        label = "Metal" if gpu == "metal" else "CUDA"
+        configs = [(4096, 32, 256), (4096, 64, 256), (8192, 32, 256), (8192, 64, 256)]
+        if gpu == "cuda":
+            configs = [(32768, 16, 256), (65280, 16, 256), (87040, 12, 256)]
+        for (n_thr, b_thr, k_steps) in configs:
+            with walker_cls(spec, table, pk, num_threads=n_thr, batch_per_thread=b_thr,
+                            init_walks=False) as g_w:
+                for idx in range(g_w.total_walks):
+                    px, py, pa, pb = pts[idx & 1023]
+                    g_w._set_slot_raw(idx, pa, pb, px, py, idx, track_checkpoint=False)
 
-            out_ev = ctypes.c_uint32(0)
-            out_err = ctypes.c_int(0)
-            lib_metal.rhonet_metal_run(m_w.ctx, 16, ctypes.byref(out_ev), ctypes.byref(out_err))
-            _check(out_err.value == 0, f"Metal warmup error: {out_err.value}")
-            m_steps = 0
-            t0 = time.perf_counter()
-            while time.perf_counter() - t0 < 2.0:
-                m_steps += int(lib_metal.rhonet_metal_run(
-                    m_w.ctx, k_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
-                ))
-                _check(out_err.value == 0, f"Metal run error: {out_err.value}")
-            dt = time.perf_counter() - t0
-            m_rate = m_steps / dt
-            print(f"  Metal GPU raw ({m_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s  ({m_rate / py_rate:6.1f}x raw vs 1c Py)")
+                out_ev = ctypes.c_uint32(0)
+                out_err = ctypes.c_int(0)
+                g_w._fn_run(g_w.ctx, 16, ctypes.byref(out_ev), ctypes.byref(out_err))
+                _check(out_err.value == 0, f"{label} warmup error: {out_err.value}")
+                m_steps = 0
+                t0 = time.perf_counter()
+                while time.perf_counter() - t0 < 2.0:
+                    m_steps += int(g_w._fn_run(
+                        g_w.ctx, k_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
+                    ))
+                    _check(out_err.value == 0, f"{label} run error: {out_err.value}")
+                dt = time.perf_counter() - t0
+                m_rate = m_steps / dt
+                print(f"  {label} GPU raw ({g_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s  ({m_rate / py_rate:6.1f}x raw vs 1c Py)")
 
-    # 5. 131-bit Curve131Fixture (5x28-bit Metal) benchmark vs Python reference
-    print("\n=== 4. Benchmarking on 131-bit prime (Curve131Fixture, 5x28-bit Metal) ===")
+    # 5. 131-bit Curve131Fixture (5x28-bit GPU) benchmark vs Python reference
+    print("\n=== 4. Benchmarking on 131-bit prime (Curve131Fixture, 5x28-bit GPU) ===")
     c131 = ec.Curve(
         p=1775747355316798319037564644570581702369, a=0, b=22,
         n=1775747355316798319049390984854222591521,
@@ -251,6 +268,24 @@ def benchmark_eccp97(backends):
         prize_pool_usdc=20000.0, max_walk_len_log2=35, v=20,
     )
     tbl131 = ec.walk_table(spec131)
+    # Validate 131-bit GPU trajectories against Python reference before benchmarking
+    py131_val = ec.BatchWalker(spec131, tbl131, pk, batch=33, rng_t=itertools.count(0).__next__)
+    for _ in range(64):
+        py131_val.step()
+    for gpu in gpu_backends:
+        walker_cls = fw.NativeMetalWalker if gpu == "metal" else fw.NativeCudaWalker
+        label = "Metal" if gpu == "metal" else "CUDA"
+        with walker_cls(spec131, tbl131, pk, num_threads=11, batch_per_thread=3,
+                        rng_t=itertools.count(0).__next__) as g_val:
+            g_val.step(64)
+            for i in range(33):
+                px, py, pa, pb, pt, psteps = py131_val.walks[i]
+                st = g_val.get_walk_state(i)
+                _check(
+                    (st["x_norm"], st["y_norm"], st["a"], st["b"], st["t"], st["steps"]) == (px, py, pa, pb, pt, psteps),
+                    f"{label} 131-bit validation mismatch on walk {i}",
+                )
+        print(f"  PASS [{label.upper()}] 33 walks x 64 steps (131-bit) 100% bit-identical to Python reference")
     py131 = ec.BatchWalker(spec131, tbl131, pk, batch=64, rng_t=itertools.count(0).__next__)
     t0 = time.perf_counter()
     while time.perf_counter() - t0 < 1.5:
@@ -266,30 +301,41 @@ def benchmark_eccp97(backends):
         P = spec131.curve.add(P, (rx, ry))
         a = (a + cj) % spec131.curve.n
         b = (b + dj) % spec131.curve.n
-    for (n_thr, b_thr, k_steps) in [(4096, 32, 256), (8192, 16, 256), (16384, 16, 256)]:
-        with fw.NativeMetalWalker(spec131, tbl131, pk, num_threads=n_thr, batch_per_thread=b_thr,
-                                  init_walks=False) as m_w:
-            for idx in range(m_w.total_walks):
-                px, py, pa, pb = pts131[idx & 1023]
-                m_w._set_slot_raw(idx, pa, pb, px, py, idx, track_checkpoint=False)
-            out_ev = ctypes.c_uint32(0)
-            out_err = ctypes.c_int(0)
-            lib_metal.rhonet_metal_run(m_w.ctx, 16, ctypes.byref(out_ev), ctypes.byref(out_err))
-            _check(out_err.value == 0, f"Metal 131 warmup error: {out_err.value}")
-            m_steps = 0
-            t0 = time.perf_counter()
-            while time.perf_counter() - t0 < 2.0:
-                m_steps += int(lib_metal.rhonet_metal_run(
-                    m_w.ctx, k_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
-                ))
-                _check(out_err.value == 0, f"Metal 131 run error: {out_err.value}")
-            dt = time.perf_counter() - t0
-            m_rate = m_steps / dt
-            print(f"  Metal GPU 5x28 raw ({m_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s  ({m_rate / py131_rate:6.1f}x raw vs 1c Py)")
+    for gpu in gpu_backends:
+        walker_cls = fw.NativeMetalWalker if gpu == "metal" else fw.NativeCudaWalker
+        label = "Metal" if gpu == "metal" else "CUDA"
+        configs = [(4096, 32, 256), (8192, 16, 256), (16384, 16, 256)]
+        if gpu == "cuda":
+            configs = [(32768, 12, 256), (65280, 12, 256), (87040, 8, 256)]
+        for (n_thr, b_thr, k_steps) in configs:
+            with walker_cls(spec131, tbl131, pk, num_threads=n_thr, batch_per_thread=b_thr,
+                            init_walks=False) as g_w:
+                for idx in range(g_w.total_walks):
+                    px, py, pa, pb = pts131[idx & 1023]
+                    g_w._set_slot_raw(idx, pa, pb, px, py, idx, track_checkpoint=False)
+                out_ev = ctypes.c_uint32(0)
+                out_err = ctypes.c_int(0)
+                g_w._fn_run(g_w.ctx, 16, ctypes.byref(out_ev), ctypes.byref(out_err))
+                _check(out_err.value == 0, f"{label} 131 warmup error: {out_err.value}")
+                m_steps = 0
+                t0 = time.perf_counter()
+                while time.perf_counter() - t0 < 2.0:
+                    m_steps += int(g_w._fn_run(
+                        g_w.ctx, k_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
+                    ))
+                    _check(out_err.value == 0, f"{label} 131 run error: {out_err.value}")
+                dt = time.perf_counter() - t0
+                m_rate = m_steps / dt
+                print(f"  {label} GPU 5x28 raw ({g_w.device_name}, {n_thr}t x B={b_thr}): {m_rate / 1e6:8.2f} M steps/s  ({m_rate / py131_rate:6.1f}x raw vs 1c Py)")
 
 
 if __name__ == "__main__":
-    backends = ("c", "metal") if fw.metal_has_device() else ("c",)
+    backends = ["c"]
+    if fw.metal_has_device():
+        backends.append("metal")
+    if fw.cuda_has_device():
+        backends.append("cuda")
+    backends = tuple(backends)
     validate_vectors(backends)
     validate_eccp97(backends)
     benchmark_eccp97(backends)

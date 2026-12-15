@@ -1,7 +1,8 @@
-"""Python ctypes bindings for RhoNet's native C (2-limb Montgomery) and
-Apple Silicon Metal (4-limb Montgomery GPU) walker kernels.
+"""Python ctypes bindings for RhoNet's native C (2-limb Montgomery),
+Apple Silicon Metal (4x32-bit & 5x28-bit GPU), and NVIDIA CUDA
+(4x32-bit & 5x28-bit GPU) walker kernels.
 
-Both backends implement the exact rhonet-v1 step function and produce
+All backends implement the exact rhonet-v1 step function and produce
 bit-identical trajectories, checkpoints, and distinguished points to
 rhonet.ec.BatchWalker.
 
@@ -166,6 +167,13 @@ class MetalWalkEvent(ctypes.Structure):
     ]
 
 
+# Shared GPU struct aliases (Metal and CUDA use identical wire layouts)
+GpuCurveParams = MetalCurveParams
+GpuWalkEvent = MetalWalkEvent
+CudaCurveParams = MetalCurveParams
+CudaWalkEvent = MetalWalkEvent
+
+
 class WalkEvent(ctypes.Structure):
     _fields_ = [
         ("walk_idx", ctypes.c_uint32),
@@ -252,6 +260,7 @@ def _build_metal_table(spec: ec.RoundSpec, table, r_bits: int, limbs: int):
 
 _CPU_LIB = None
 _METAL_LIB = None
+_CUDA_LIB = None
 
 
 def load_cpu_lib():
@@ -386,6 +395,98 @@ def metal_has_device() -> bool:
         return False
     lib = load_metal_lib()
     return bool(lib.rhonet_metal_has_device())
+
+
+def load_cuda_lib():
+    global _CUDA_LIB
+    if _CUDA_LIB is None:
+        if sys.platform == "darwin":
+            raise RuntimeError("CUDA backend is not available on macOS")
+        lib_path = NATIVE_DIR / "librhonet_cuda.so"
+        if not lib_path.exists():
+            raise RuntimeError(
+                "librhonet_cuda.so not found; build it with `make -C native cuda`"
+            )
+        lib = ctypes.CDLL(str(lib_path))
+        try:
+            lib.rhonet_cuda_abi_version.argtypes = []
+            lib.rhonet_cuda_abi_version.restype = ctypes.c_uint32
+            lib.rhonet_cuda_params_size.argtypes = []
+            lib.rhonet_cuda_params_size.restype = ctypes.c_uint32
+        except AttributeError as exc:
+            raise RuntimeError(
+                "librhonet_cuda.so is outdated (missing ABI version symbols); run `make -C native cuda`"
+            ) from exc
+        abi = lib.rhonet_cuda_abi_version()
+        psz = lib.rhonet_cuda_params_size()
+        expected_psz = ctypes.sizeof(CudaCurveParams)
+        if abi != 1 or psz != expected_psz:
+            raise RuntimeError(
+                f"librhonet_cuda.so ABI mismatch (got abi={abi}, params_size={psz}; "
+                f"expected abi=1, params_size={expected_psz}); run `make -C native cuda`"
+            )
+        lib.rhonet_cuda_has_device.argtypes = []
+        lib.rhonet_cuda_has_device.restype = ctypes.c_int
+        lib.rhonet_cuda_create.argtypes = [
+            ctypes.POINTER(CudaCurveParams),
+            ctypes.POINTER(TableEntryWire),
+            ctypes.c_uint32,
+        ]
+        lib.rhonet_cuda_create.restype = ctypes.c_void_p
+        lib.rhonet_cuda_set_slot.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+        ]
+        lib.rhonet_cuda_set_slot.restype = ctypes.c_int
+        lib.rhonet_cuda_get_slot.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(U192),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.rhonet_cuda_get_slot.restype = ctypes.c_int
+        lib.rhonet_cuda_events_ptr.argtypes = [ctypes.c_void_p]
+        lib.rhonet_cuda_events_ptr.restype = ctypes.c_void_p
+        lib.rhonet_cuda_device_name.argtypes = [ctypes.c_void_p]
+        lib.rhonet_cuda_device_name.restype = ctypes.c_char_p
+        lib.rhonet_cuda_run.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.rhonet_cuda_run.restype = ctypes.c_uint64
+        lib.rhonet_cuda_destroy.argtypes = [ctypes.c_void_p]
+        lib.rhonet_cuda_destroy.restype = None
+        _CUDA_LIB = lib
+    return _CUDA_LIB
+
+
+def cuda_has_device() -> bool:
+    """Return True if librhonet_cuda.so is built and a CUDA GPU device is available."""
+    if sys.platform == "darwin":
+        return False
+    if not (NATIVE_DIR / "librhonet_cuda.so").exists():
+        return False
+    try:
+        lib = load_cuda_lib()
+    except OSError:
+        return False
+    return bool(lib.rhonet_cuda_has_device())
 
 
 class NativeCpuWalker:
@@ -547,13 +648,28 @@ class NativeCpuWalker:
             return ec.checkpoint_opening(self.checkpoints[t], segment)
 
 
-class NativeMetalWalker:
-    """Apple Silicon Metal GPU walker backed by 32-lane AoSoA 4x32-bit (p < 2^127)
-    and 5x28-bit deferred-carry (p, n < 2^136; up to 136-bit, ECCp-131) MSL kernels."""
+class _NativeGpuWalker:
+    """Shared base class for 32-lane AoSoA GPU walkers (Metal and CUDA).
+
+    Supports both 4x32-bit (p < 2^127, n < 2^128) and 5x28-bit deferred-carry
+    (p < 2^136, n < 2^136; including ECCp-131) kernels.
+    """
+
+    _BACKEND_NAME = "GPU"
+    _SYM_PREFIX = ""
+
+    def _load_lib(self):
+        raise NotImplementedError
+
+    def _create_ctx(self, params, table_arr, table_len: int):
+        raise NotImplementedError
+
+    def _p_bits(self) -> int:
+        return (self.p - 2).bit_length()
 
     def __init__(self, spec: ec.RoundSpec, table, pubkey_hex: str,
                  num_threads: int = 2048, batch_per_thread: int = 32,
-                 rng_t=None, max_events: int = 262144, init_walks: bool = True):
+                 rng_t=None, max_events: int | None = None, init_walks: bool = True):
         # Auto-select 4x32-bit (p < 2^127, n < 2^128) or 5x28-bit (p, n < 2^136, ECCp-131) kernel.
         if spec.curve.p < (1 << 127) and spec.curve.n < (1 << 128):
             limbs = 4
@@ -576,6 +692,8 @@ class NativeMetalWalker:
             raise ValueError(
                 f"AoSoA word count ({limbs} * {padded_walks}) exceeds 32-bit shader offset limit ({UINT32_MAX})"
             )
+        if max_events is None:
+            max_events = max(262144, 2 * total_walks)
         if type(max_events) is not int or not (1 <= max_events <= UINT32_MAX):
             raise ValueError(f"max_events must be an int in [1, {UINT32_MAX}]")
         if init_walks and not callable(rng_t):
@@ -595,19 +713,27 @@ class NativeMetalWalker:
         self.total_walks = total_walks
         self.max_events = max_events
         self.rng_t = rng_t
-        self.lib = load_metal_lib()
+        self.lib = self._load_lib()
+
+        pfx = self._SYM_PREFIX
+        self._fn_set_slot = getattr(self.lib, f"{pfx}set_slot")
+        self._fn_get_slot = getattr(self.lib, f"{pfx}get_slot")
+        self._fn_events_ptr = getattr(self.lib, f"{pfx}events_ptr")
+        self._fn_device_name = getattr(self.lib, f"{pfx}device_name")
+        self._fn_run = getattr(self.lib, f"{pfx}run")
+        self._fn_destroy = getattr(self.lib, f"{pfx}destroy")
 
         one_m, _, _, n0inv32 = _mont_constants(self.p, self.r_bits)
         r3_m = pow(1 << self.r_bits, 3, self.p)
         pm2 = self.p - 2
-        self.params = MetalCurveParams(
+        self.params = GpuCurveParams(
             p=self._pack(self.p),
             n=self._pack(spec.curve.n),
             p_minus_2=U192.from_int(pm2),
             one_m=self._pack(one_m),
             r3_m=self._pack(r3_m),
             n0inv32=n0inv32,
-            p_bits=pm2.bit_length(),
+            p_bits=self._p_bits(),
             w=spec.w,
             r_mask=spec.r - 1,
             v_mask=(1 << spec.v) - 1,
@@ -621,16 +747,13 @@ class NativeMetalWalker:
             limb_bits=limb_bits,
         )
         self.table_arr = _build_metal_table(spec, table, self.r_bits, limbs)
-        shader_path = str(NATIVE_DIR / "rhonet_metal.metal").encode("utf-8")
-        self.ctx = self.lib.rhonet_metal_create(
-            shader_path, ctypes.byref(self.params), self.table_arr, len(table)
-        )
+        self.ctx = self._create_ctx(self.params, self.table_arr, len(table))
         if not self.ctx:
-            raise RuntimeError("Failed to initialize Metal walker context")
+            raise RuntimeError(f"Failed to initialize {self._BACKEND_NAME} walker context")
 
-        events_addr = self.lib.rhonet_metal_events_ptr(self.ctx)
-        self._events = (MetalWalkEvent * self.max_events).from_address(events_addr)
-        self.device_name = self.lib.rhonet_metal_device_name(self.ctx).decode("utf-8")
+        events_addr = self._fn_events_ptr(self.ctx)
+        self._events = (GpuWalkEvent * self.max_events).from_address(events_addr)
+        self.device_name = self._fn_device_name(self.ctx).decode("utf-8")
         self.checkpoints = {}
         self._pending_refills = deque()
         self._pending_dps = []
@@ -645,10 +768,10 @@ class NativeMetalWalker:
                 raise
 
     def __copy__(self):
-        raise TypeError("NativeMetalWalker cannot be copied")
+        raise TypeError(f"{type(self).__name__} cannot be copied")
 
     def __deepcopy__(self, memo):
-        raise TypeError("NativeMetalWalker cannot be copied")
+        raise TypeError(f"{type(self).__name__} cannot be copied")
 
     def __enter__(self):
         return self
@@ -663,19 +786,19 @@ class NativeMetalWalker:
         ua = self._pack(a)
         ub = self._pack(b)
         branch_j = ec.branch_index(x, self.spec.r, self.spec.w)
-        rc = self.lib.rhonet_metal_set_slot(
+        rc = self._fn_set_slot(
             self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
             ctypes.byref(ua), ctypes.byref(ub), t, steps, active, branch_j
         )
         if rc != 0:
-            raise RuntimeError(f"rhonet_metal_set_slot failed for idx={idx}")
+            raise RuntimeError(f"{self._SYM_PREFIX}set_slot failed for idx={idx}")
 
     def _set_slot_raw(self, idx: int, a: int, b: int, x: int, y: int, t: int,
                       track_checkpoint: bool = False):
         """Internal raw slot setter for benchmarks/tests (bypasses PRF derivation)."""
         with self._lock:
             if not self.ctx:
-                raise RuntimeError("NativeMetalWalker is closed")
+                raise RuntimeError(f"{type(self).__name__} is closed")
             if not (0 <= idx < self.total_walks):
                 raise IndexError(idx)
             if track_checkpoint:
@@ -691,22 +814,22 @@ class NativeMetalWalker:
             raise ValueError("active must be 0 or 1")
         with self._lock:
             if not self.ctx:
-                raise RuntimeError("NativeMetalWalker is closed")
+                raise RuntimeError(f"{type(self).__name__} is closed")
             x_m, y_m, ua, ub = U192(), U192(), U192(), U192()
             t, steps = ctypes.c_uint64(0), ctypes.c_uint64(0)
             act, bj = ctypes.c_uint8(0), ctypes.c_uint8(0)
-            if self.lib.rhonet_metal_get_slot(
+            if self._fn_get_slot(
                 self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
                 ctypes.byref(ua), ctypes.byref(ub),
                 ctypes.byref(t), ctypes.byref(steps), ctypes.byref(act), ctypes.byref(bj)
             ) != 0:
-                raise RuntimeError(f"rhonet_metal_get_slot failed for idx={idx}")
-            if self.lib.rhonet_metal_set_slot(
+                raise RuntimeError(f"{self._SYM_PREFIX}get_slot failed for idx={idx}")
+            if self._fn_set_slot(
                 self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
                 ctypes.byref(ua), ctypes.byref(ub),
                 t.value, steps.value, active, bj.value
             ) != 0:
-                raise RuntimeError(f"rhonet_metal_set_slot failed for idx={idx}")
+                raise RuntimeError(f"{self._SYM_PREFIX}set_slot failed for idx={idx}")
 
     def _init_slot_unlocked(self, idx: int):
         while True:
@@ -720,19 +843,19 @@ class NativeMetalWalker:
     def get_walk_state(self, idx: int) -> dict:
         with self._lock:
             if not self.ctx:
-                raise RuntimeError("NativeMetalWalker is closed")
+                raise RuntimeError(f"{type(self).__name__} is closed")
             if not (0 <= idx < self.total_walks):
                 raise IndexError(idx)
             x_m, y_m, ua, ub = U192(), U192(), U192(), U192()
             t, steps = ctypes.c_uint64(0), ctypes.c_uint64(0)
             act, bj = ctypes.c_uint8(0), ctypes.c_uint8(0)
-            rc = self.lib.rhonet_metal_get_slot(
+            rc = self._fn_get_slot(
                 self.ctx, idx, ctypes.byref(x_m), ctypes.byref(y_m),
                 ctypes.byref(ua), ctypes.byref(ub),
                 ctypes.byref(t), ctypes.byref(steps), ctypes.byref(act), ctypes.byref(bj)
             )
             if rc != 0:
-                raise RuntimeError(f"rhonet_metal_get_slot failed for idx={idx}")
+                raise RuntimeError(f"{self._SYM_PREFIX}get_slot failed for idx={idx}")
             x_norm = (self._unpack(x_m) * self.r_inv) % self.p
             y_norm = (self._unpack(y_m) * self.r_inv) % self.p
             return {
@@ -754,17 +877,17 @@ class NativeMetalWalker:
     def _run_once_unlocked(self, num_steps: int, auto_replace: bool):
         out_ev = ctypes.c_uint32(0)
         out_err = ctypes.c_int(0)
-        did = self.lib.rhonet_metal_run(
+        did = self._fn_run(
             self.ctx, num_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
         )
         if out_err.value == -1:
             # GPU state is uncertain; invalidate context so no corrupted DP can be produced.
             self._close_unlocked()
-            raise RuntimeError("Metal command buffer execution failed; walker invalidated")
+            raise RuntimeError(f"{self._BACKEND_NAME} execution failed; walker invalidated")
         if out_err.value == -2 or out_ev.value > self.max_events:
             self._close_unlocked()
             raise RuntimeError(
-                f"Metal event buffer overflow (max={self.max_events}); "
+                f"{self._BACKEND_NAME} event buffer overflow (max={self.max_events}); "
                 "walker invalidated to prevent corrupted checkpoint chains"
             )
         self.steps_done += int(did)
@@ -808,7 +931,7 @@ class NativeMetalWalker:
             return []
         with self._lock:
             if not self.ctx:
-                raise RuntimeError("NativeMetalWalker is closed")
+                raise RuntimeError(f"{type(self).__name__} is closed")
             if auto_replace and self._pending_refills:
                 self._drain_pending_refills_unlocked()
 
@@ -847,7 +970,7 @@ class NativeMetalWalker:
     def _close_unlocked(self):
         if getattr(self, "ctx", None):
             self._events = None
-            self.lib.rhonet_metal_destroy(self.ctx)
+            self._fn_destroy(self.ctx)
             self.ctx = None
 
     def close(self):
@@ -860,3 +983,39 @@ class NativeMetalWalker:
 
     def __del__(self):
         self.close()
+
+
+class NativeMetalWalker(_NativeGpuWalker):
+    """Apple Silicon Metal GPU walker backed by 32-lane AoSoA 4x32-bit (p < 2^127)
+    and 5x28-bit deferred-carry (p, n < 2^136; up to 136-bit, ECCp-131) MSL kernels."""
+
+    _BACKEND_NAME = "Metal"
+    _SYM_PREFIX = "rhonet_metal_"
+
+    def _load_lib(self):
+        return load_metal_lib()
+
+    def _create_ctx(self, params, table_arr, table_len: int):
+        shader_path = str(NATIVE_DIR / "rhonet_metal.metal").encode("utf-8")
+        return self.lib.rhonet_metal_create(
+            shader_path, ctypes.byref(params), table_arr, table_len
+        )
+
+
+class NativeCudaWalker(_NativeGpuWalker):
+    """NVIDIA CUDA GPU walker backed by 4x32-bit (p < 2^127) and 5x28-bit
+    deferred-carry (p, n < 2^136; up to 136-bit, ECCp-131) CUDA kernels."""
+
+    _BACKEND_NAME = "CUDA"
+    _SYM_PREFIX = "rhonet_cuda_"
+
+    def _p_bits(self) -> int:
+        return self.p.bit_length()
+
+    def _load_lib(self):
+        return load_cuda_lib()
+
+    def _create_ctx(self, params, table_arr, table_len: int):
+        return self.lib.rhonet_cuda_create(
+            ctypes.byref(params), table_arr, table_len
+        )
